@@ -107,6 +107,11 @@ void setup() {
   connectWiFi();
 
   uiShowMessage("Scanning", "for traffic", dma_display->color565(0, 200, 255));
+  // Heap headroom at boot, with the panel's DMA buffers already allocated.
+  // Worth watching: the flight feed needs a contiguous ~35KB and a TLS
+  // handshake wants ~40KB more.
+  Serial.printf("Heap free %u, largest block %u, tracking up to %d aircraft\n",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap(), MAX_TRACKED);
   Serial.printf("Observer %.5f,%.5f window %.0fdeg +/-%.0f radius %dnm\n",
                 (double)OBS_LAT, (double)OBS_LON,
                 (double)settings().headingDeg, (double)settings().fovHalfDeg,
@@ -192,8 +197,11 @@ void loop() {
   }
   lastPollMs = now;
 
-  FlightList list;
-  TrackResult result = pollFlights(list);
+  // Poll straight into the persistent list rather than a local: at
+  // MAX_TRACKED=128 a FlightList is ~10KB, which does not belong on the loop
+  // stack next to a TLS handshake. Safe because pollFlights returns
+  // TRACK_ERROR before it touches `out`, so a failed poll leaves this intact.
+  TrackResult result = pollFlights(currentList);
 
   // A failed poll says nothing about the sky, so don't let it age out the
   // aircraft on screen. Repeated failures usually mean the association is
@@ -211,10 +219,8 @@ void loop() {
   }
   pollFailures = 0;
 
-  currentList = list;
-
   Flight found;
-  if (result == TRACK_OK && selectFlight(list, currentFlight, found)) {
+  if (result == TRACK_OK && selectFlight(currentList, currentFlight, found)) {
     // Only hit adsbdb when the aircraft actually changes.
     bool changed = !currentFlight.valid || strcmp(currentFlight.hex, found.hex) != 0;
     currentFlight = found;

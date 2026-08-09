@@ -50,9 +50,19 @@ enum TrackResult {
 };
 
 // Every airborne aircraft in range, nearest first -- all bearings, because the
-// radar view shows a full 360. Sized to cover roughly what a 40nm radius over
-// Hoboken actually returns (~36 airborne) so the sweep is not truncated.
-#define MAX_TRACKED 32
+// radar view shows a full 360.
+//
+// Sized off measurement, not guesswork: a 40nm radius over Hoboken returns
+// ~36 airborne at a quiet hour but 117 at a busy one, and the 50nm ceiling
+// would scale that past 180. At 32 slots the busy case silently dropped
+// aircraft that were actually visible out of the window (they sat at ranks
+// 30, 36 and 43 by distance), which is the one thing this list must never do.
+//
+// 256 covers the worst case outright. It costs ~19KB of static RAM, which is
+// affordable at ~20% usage on a 320KB part. insertSorted still evicts
+// out-of-window traffic first, so if it ever did overflow, the radar's far
+// field degrades rather than the list of what you can see.
+#define MAX_TRACKED 256
 
 struct FlightList {
   Flight items[MAX_TRACKED];

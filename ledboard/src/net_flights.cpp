@@ -11,10 +11,11 @@ static const float FT_PER_NM = 6076.12f;
 // ----------------------------------------------------------------------------
 // Runtime settings
 // ----------------------------------------------------------------------------
-// The radius ceiling is not arbitrary: the feed is ~35KB at 40nm and grows
-// with the area, so around 50nm it approaches MAX_BODY_BYTES. Past that the
-// body would be truncated and every poll would fail, so the clamp keeps the
-// board working rather than letting a slider break it.
+// The radius ceiling is not arbitrary. The feed grows with the area covered:
+// ~35KB at 40nm on a quiet hour, ~109KB on a busy one. Parsing is streamed so
+// the response size itself no longer has to fit in RAM, but the filtered
+// document still does, and that scales with aircraft count. 50nm keeps it
+// inside the heap the panel's DMA buffers leave behind.
 static const int   RADIUS_MIN_NM = 5;
 static const int   RADIUS_MAX_NM = 50;
 
@@ -92,56 +93,63 @@ static bool parseAltitude(JsonVariantConst v, int& outFt) {
   return false;
 }
 
-// Largest body we will buffer. The 40nm feed runs ~35KB; the cap stops a
-// surprise response from exhausting the heap.
-static const size_t MAX_BODY_BYTES = 72 * 1024;
 static const unsigned long BODY_IDLE_TIMEOUT_MS = 10000;
 
-// Read the whole body into `buf` with an explicit idle timeout.
+// ----------------------------------------------------------------------------
+// A Stream wrapper whose read() blocks instead of reporting end-of-input.
 //
-// Parsing straight off the TLS socket looks tidier but is unreliable here:
-// when the stream briefly runs dry ArduinoJson sees read() == -1, treats it as
-// end of document, and reports IncompleteInput. Draining the socket ourselves
-// makes the "no data yet" and "actually finished" cases distinguishable.
-static bool readBody(HTTPClient& http, uint8_t* buf, size_t cap, size_t& outLen) {
-  WiFiClient* stream = http.getStreamPtr();
-  if (!stream) return false;
+// This exists because of a specific failure. Handing ArduinoJson the raw TLS
+// stream produced constant IncompleteInput: when the socket briefly ran dry
+// mid-document, read() returned -1 and the parser took that as the end of the
+// document. Buffering the whole body fixed it, but only until the feed grew --
+// a busy 40nm radius now returns ~109KB, and the largest contiguous block this
+// part can hand out is around 110KB, so a single allocation that size is
+// hopeless.
+//
+// Blocking here means memory scales with the FILTERED result (tens of KB)
+// rather than the response, and "no data yet" stays distinguishable from
+// "actually finished".
+// ----------------------------------------------------------------------------
+class BlockingStream : public Stream {
+ public:
+  BlockingStream(WiFiClient& c, unsigned long timeoutMs)
+      : client_(c), timeout_(timeoutMs) {}
 
-  int expected = http.getSize();   // -1 when the server does not send a length
-  size_t got = 0;
-  unsigned long lastData = millis();
+  int available() override { return client_.available(); }
+  int peek() override      { return client_.peek(); }
+  size_t write(uint8_t) override { return 0; }   // read-only
 
-  while (got < cap) {
-    int avail = stream->available();
-    if (avail <= 0) {
-      bool done = expected > 0 && got >= (size_t)expected;
-      if (done) break;
-      if (!http.connected()) break;
-      if (millis() - lastData > BODY_IDLE_TIMEOUT_MS) {
-        Serial.printf("[http] body idle timeout at %u bytes\n", (unsigned)got);
-        break;
-      }
-      delay(2);
-      continue;
+  int read() override {
+    unsigned long t0 = millis();
+    for (;;) {
+      if (client_.available() > 0) return client_.read();
+      if (!client_.connected() && client_.available() == 0) return -1;  // done
+      if (millis() - t0 > timeout_) return -1;                          // stalled
+      delay(1);
     }
-
-    size_t want = (size_t)avail;
-    if (want > cap - got) want = cap - got;
-    int n = stream->readBytes(buf + got, want);
-    if (n <= 0) { delay(2); continue; }
-    got += (size_t)n;
-    lastData = millis();
-
-    if (expected > 0 && got >= (size_t)expected) break;
   }
 
-  outLen = got;
-  if (expected > 0 && got < (size_t)expected) {
-    Serial.printf("[http] short read %u/%d\n", (unsigned)got, expected);
-    return false;
+  size_t readBytes(char* buf, size_t len) override {
+    size_t got = 0;
+    unsigned long t0 = millis();
+    while (got < len) {
+      int avail = client_.available();
+      if (avail > 0) {
+        size_t want = (size_t)avail < len - got ? (size_t)avail : len - got;
+        int n = client_.readBytes((uint8_t*)buf + got, want);
+        if (n > 0) { got += (size_t)n; t0 = millis(); continue; }
+      }
+      if (!client_.connected() && client_.available() == 0) break;
+      if (millis() - t0 > timeout_) break;
+      delay(1);
+    }
+    return got;
   }
-  return got > 0;
-}
+
+ private:
+  WiFiClient& client_;
+  unsigned long timeout_;
+};
 
 // `retryable` distinguishes a transport hiccup worth another go from a
 // definitive answer like 404 (adsbdb's way of saying "callsign unknown").
@@ -173,32 +181,19 @@ static bool httpGetJsonOnce(const char* url, JsonDocument& doc,
   }
 
   int expected = http.getSize();
-  size_t cap = (expected > 0) ? (size_t)expected + 1 : MAX_BODY_BYTES;
-  if (cap > MAX_BODY_BYTES) cap = MAX_BODY_BYTES;
+  WiFiClient* raw = http.getStreamPtr();
+  if (!raw) { http.end(); return false; }
 
-  uint8_t* buf = (uint8_t*)malloc(cap);
-  if (!buf) {
-    Serial.printf("[http] malloc %u failed (heap %u, max block %u)\n",
-                  (unsigned)cap, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    http.end();
-    return false;
-  }
-
-  size_t len = 0;
-  bool ok = readBody(http, buf, cap, len);
+  BlockingStream body(*raw, BODY_IDLE_TIMEOUT_MS);
+  DeserializationError err =
+      deserializeJson(doc, body, DeserializationOption::Filter(filter));
   http.end();
 
-  if (ok) {
-    DeserializationError err =
-        deserializeJson(doc, buf, len, DeserializationOption::Filter(filter));
-    if (err) {
-      Serial.printf("[json] %s (%u bytes, heap %u)\n",
-                    err.c_str(), (unsigned)len, ESP.getFreeHeap());
-      ok = false;
-    }
+  bool ok = !err;
+  if (err) {
+    Serial.printf("[json] %s (content-length %d, heap %u, max block %u)\n",
+                  err.c_str(), expected, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   }
-
-  free(buf);
   return ok;
 }
 
@@ -214,17 +209,49 @@ static bool httpGetJson(const char* url, JsonDocument& doc,
   return false;
 }
 
-// Insert into a list kept sorted by slant range, dropping the farthest when
-// full. MAX_TRACKED is small, so a straight insertion beats sorting after.
-static void insertSorted(FlightList& list, const Flight& f) {
+// Position `f` would occupy in a list ordered by slant range.
+static int insertPos(const FlightList& list, const Flight& f) {
   int pos = list.count;
   while (pos > 0 && list.items[pos - 1].slantRangeNm > f.slantRangeNm) pos--;
-  if (pos >= MAX_TRACKED) return;
+  return pos;
+}
 
-  int last = (list.count < MAX_TRACKED) ? list.count : MAX_TRACKED - 1;
-  for (int i = last; i > pos; i--) list.items[i] = list.items[i - 1];
+// Insert into a list kept sorted by slant range. Straight insertion beats
+// sorting afterwards at this size.
+//
+// When full, the entry evicted is the farthest OUT-OF-WINDOW one, not simply
+// the farthest. Visible aircraft are frequently not the nearest -- the nearest
+// is often behind you -- so plain distance eviction quietly dropped aircraft
+// the list and detail views existed to show.
+static void insertSorted(FlightList& list, const Flight& f) {
+  if (list.count < MAX_TRACKED) {
+    int pos = insertPos(list, f);
+    for (int i = list.count; i > pos; i--) list.items[i] = list.items[i - 1];
+    list.items[pos] = f;
+    list.count++;
+    return;
+  }
+
+  int victim = -1;
+  for (int i = MAX_TRACKED - 1; i >= 0; i--) {
+    if (!list.items[i].inWindow) { victim = i; break; }
+  }
+  if (victim < 0) victim = MAX_TRACKED - 1;   // everything kept is visible
+
+  // Only displace the victim if `f` is a better keep: visible when the victim
+  // is not, or simply nearer.
+  bool better = (f.inWindow && !list.items[victim].inWindow) ||
+                (f.inWindow == list.items[victim].inWindow &&
+                 f.slantRangeNm < list.items[victim].slantRangeNm);
+  if (!better) return;
+
+  for (int i = victim; i < MAX_TRACKED - 1; i++) list.items[i] = list.items[i + 1];
+  list.count = MAX_TRACKED - 1;
+
+  int pos = insertPos(list, f);
+  for (int i = list.count; i > pos; i--) list.items[i] = list.items[i - 1];
   list.items[pos] = f;
-  if (list.count < MAX_TRACKED) list.count++;
+  list.count = MAX_TRACKED;
 }
 
 TrackResult pollFlights(FlightList& out) {
