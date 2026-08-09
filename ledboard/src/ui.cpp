@@ -1,6 +1,7 @@
 #include "tracker.h"
 #include "config.h"
 #include <math.h>
+#include <Fonts/TomThumb.h>   // 3x5 glyphs, 6px line pitch
 
 // ----------------------------------------------------------------------------
 // 64x64 layout
@@ -42,10 +43,39 @@ static const uint16_t COL_DIM   = RGB( 70,  70,  70);
 static const uint16_t COL_CLIMB   = RGB( 60, 230,  90);  // departing
 static const uint16_t COL_DESCEND = RGB(255, 110,  40);  // arriving
 
+// Active brightness, remote-controllable. 0 means the panel stays dark.
+static uint8_t activeBrightness = BRIGHTNESS_ACTIVE;
+
 void uiBegin(MatrixPanel_I2S_DMA* panel) {
   gfx = panel;
   gfx->setTextSize(1);
   gfx->setTextWrap(false);
+}
+
+void uiSetBrightness(uint8_t brightness) { activeBrightness = brightness; }
+uint8_t uiGetBrightness() { return activeBrightness; }
+
+void uiBlank() {
+  if (!gfx) return;
+  gfx->setBrightness8(0);
+  gfx->clearScreen();
+}
+
+// Stale keeps the same ratio the fixed constants used (1/4), so dimming at
+// night dims the stale state too instead of it staying brighter than live.
+static uint8_t staleBrightness() {
+  if (activeBrightness == 0) return 0;
+  uint8_t v = activeBrightness / 4;
+  return v < 4 ? 4 : v;
+}
+
+// Every view starts here, so "off" is enforced in one place.
+static bool beginFrame(bool stale) {
+  if (!gfx) return false;
+  if (activeBrightness == 0) { uiBlank(); return false; }
+  gfx->setBrightness8(stale ? staleBrightness() : activeBrightness);
+  gfx->clearScreen();
+  return true;
 }
 
 static void drawText(int x, int y, const char* s, uint16_t color) {
@@ -70,8 +100,7 @@ void uiClear() {
 
 void uiShowMessage(const char* line1, const char* line2, uint16_t color) {
   if (!gfx) return;
-  gfx->setBrightness8(BRIGHTNESS_ACTIVE);
-  gfx->clearScreen();
+  if (!beginFrame(false)) return;
   drawCentered(24, line1, color, 1);
   if (line2 && line2[0]) drawCentered(36, line2, COL_DIM, 1);
 }
@@ -127,8 +156,7 @@ static void drawCompass(float relBearingDeg, bool stale) {
 void uiShowFlight(const Flight& f, const Route& r, bool stale) {
   if (!gfx) return;
 
-  gfx->setBrightness8(stale ? BRIGHTNESS_STALE : BRIGHTNESS_ACTIVE);
-  gfx->clearScreen();
+  if (!beginFrame(stale)) return;
 
   drawLogoBand(r, f);
 
@@ -171,4 +199,129 @@ void uiShowFlight(const Flight& f, const Route& r, bool stale) {
   drawText(0, ROW_DIST, buf, stale ? COL_DIM : COL_DIST);
 
   drawCompass(f.relBearingDeg, stale);
+}
+
+// ----------------------------------------------------------------------------
+// List view: everything in the window arc at once.
+//
+// TomThumb is 3px wide with a 4px advance and a 6px line pitch, so 64x64 holds
+// 16 characters across and 10 lines down. One line goes to the header, leaving
+// nine aircraft. Custom GFX fonts position by baseline, not by the top of the
+// glyph, hence the +5 offsets.
+// ----------------------------------------------------------------------------
+static const int TT_ADVANCE = 4;
+static const int TT_PITCH   = 6;
+static const int LIST_ROWS  = 9;
+
+static uint16_t phaseColor(const Flight& f, bool stale) {
+  if (stale) return COL_DIM;
+  if (f.verticalRateFpm >  VERT_RATE_THRESHOLD_FPM) return COL_CLIMB;
+  if (f.verticalRateFpm < -VERT_RATE_THRESHOLD_FPM) return COL_DESCEND;
+  return RGB(210, 210, 210);
+}
+
+// Where to look, compressed to one character.
+static char bearingChar(float rel) {
+  if (rel < -25.0f) return '<';
+  if (rel >  25.0f) return '>';
+  return '^';
+}
+
+void uiShowList(const FlightList& list, const Flight& selected, bool stale) {
+  if (!gfx) return;
+
+  if (!beginFrame(stale)) return;
+  gfx->setFont(&TomThumb);
+  gfx->setTextSize(1);
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "IN VIEW %d", list.totalInView);
+  gfx->setTextColor(stale ? COL_DIM : RGB(0, 200, 255));
+  gfx->setCursor(0, 5);
+  gfx->print(buf);
+  gfx->drawFastHLine(0, 7, 64, stale ? COL_DIM : RGB(0, 70, 110));
+
+  int rows = list.count < LIST_ROWS ? list.count : LIST_ROWS;
+  for (int i = 0; i < rows; i++) {
+    const Flight& f = list.items[i];
+    int y = 14 + i * TT_PITCH;
+
+    // Highlight whichever aircraft the detail view is showing.
+    bool isSel = selected.valid && strcmp(selected.hex, f.hex) == 0;
+    if (isSel && !stale) gfx->fillRect(0, y - 5, 64, TT_PITCH, RGB(0, 40, 70));
+
+    // 15 columns: ident(6) alt-in-hundreds(3) distance(3) direction(1).
+    snprintf(buf, sizeof(buf), "%-6.6s%3d%3.0f%c",
+             f.callsign[0] ? f.callsign : f.registration,
+             f.altitudeFt / 100,
+             f.slantRangeNm,
+             bearingChar(f.relBearingDeg));
+
+    gfx->setTextColor(isSel && !stale ? RGB(255, 255, 255) : phaseColor(f, stale));
+    gfx->setCursor(0, y);
+    gfx->print(buf);
+  }
+
+  if (list.count == 0) {
+    gfx->setTextColor(COL_DIM);
+    gfx->setCursor(0, 30);
+    gfx->print("NOTHING IN VIEW");
+  }
+
+  gfx->setFont(NULL);   // back to the built-in 6x8 for the other views
+}
+
+// ----------------------------------------------------------------------------
+// Radar view: plan position, window heading pointing up. Range rings are
+// scaled to SEARCH_RADIUS_NM and the shaded wedge is the window's arc.
+// ----------------------------------------------------------------------------
+void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
+  if (!gfx) return;
+
+  if (!beginFrame(stale)) return;
+
+  const int cx = 32, cy = 46, maxR = 40;   // observer near the bottom centre
+  uint16_t grid = stale ? COL_DIM : RGB(0, 60, 90);
+
+  // Range rings at a third and two thirds of the search radius.
+  gfx->drawCircle(cx, cy, maxR / 3, grid);
+  gfx->drawCircle(cx, cy, (maxR * 2) / 3, grid);
+  gfx->drawCircle(cx, cy, maxR, grid);
+
+  // Edges of the window's field of view.
+  for (int s = -1; s <= 1; s += 2) {
+    float a = radians(WINDOW_FOV_HALF_DEG * s);
+    gfx->drawLine(cx, cy,
+                  cx + (int)lroundf(sinf(a) * maxR),
+                  cy - (int)lroundf(cosf(a) * maxR), grid);
+  }
+  gfx->drawPixel(cx, cy, stale ? COL_DIM : RGB(255, 255, 255));
+
+  for (int i = 0; i < list.count; i++) {
+    const Flight& f = list.items[i];
+    float r = (f.slantRangeNm / (float)SEARCH_RADIUS_NM) * maxR;
+    if (r > maxR) r = maxR;
+    float a = radians(f.relBearingDeg);
+
+    int x = cx + (int)lroundf(sinf(a) * r);
+    int y = cy - (int)lroundf(cosf(a) * r);
+    if (x < 0 || x > 63 || y < 0 || y > 63) continue;
+
+    bool isSel = selected.valid && strcmp(selected.hex, f.hex) == 0;
+    if (isSel && !stale) {
+      // Ring the selected aircraft so it is findable among the dots.
+      gfx->drawCircle(x, y, 2, RGB(255, 255, 255));
+      gfx->drawPixel(x, y, RGB(255, 255, 255));
+    } else {
+      gfx->drawPixel(x, y, phaseColor(f, stale));
+    }
+  }
+
+  gfx->setFont(&TomThumb);
+  gfx->setTextColor(stale ? COL_DIM : RGB(0, 200, 255));
+  gfx->setCursor(0, 5);
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%dNM %d", SEARCH_RADIUS_NM, list.totalInView);
+  gfx->print(buf);
+  gfx->setFont(NULL);
 }

@@ -22,26 +22,46 @@
 // Compass heading the window faces, degrees true. 0=N, 90=E, 180=S, 270=W.
 #define WINDOW_HEADING_DEG  210.0f
 
+// Eye height above sea level, feet. 6th floor in Hoboken: roughly 15ft of
+// ground elevation plus five storeys at ~11ft. Aircraft altitudes from the
+// feed are MSL, so this is subtracted before working out the elevation angle.
+// The correction itself is small (well under a degree for airliners) - what
+// being up here really buys is a clear horizon, which is why the minimum
+// elevation below is set lower than it would be at street level.
+#define OBSERVER_ALT_FT  70
+
 // Half-width of the window's field of view. A plane is "visible" when its
 // bearing is within +/- this many degrees of WINDOW_HEADING_DEG. 60 gives a
 // 120-degree arc, about what you see through an ordinary window.
 #define WINDOW_FOV_HALF_DEG  60.0f
 
 // Search radius in nautical miles (airplanes.live allows up to 250).
-// Raise it if the panel sits idle, lower it if it only ever shows distant
-// specks you cannot pick out of the sky.
+// 40nm is tuned for this location: a tighter radius leaves the panel idle
+// because only a couple of aircraft sit inside the window arc at any moment.
 #define SEARCH_RADIUS_NM  40
 
 // ----------------------------------------------------------------------------
 // Visibility filtering
 // ----------------------------------------------------------------------------
-// Elevation angle limits, degrees above the horizon. Below MIN it is behind
-// the skyline; above MAX it is too close to straight up to see from a window.
-#define MIN_ELEVATION_DEG   3.0f
+// Elevation angle limits, degrees above the horizon.
+//
+// Being on the 6th floor does NOT clear the horizon here: the building
+// opposite is also six storeys, so it sets the floor rather than the street
+// does. Its roofline sits roughly 8ft above eye level (a 6-storey roof at
+// ~66ft against an eye height of ~60ft) across a Hoboken street of about
+// 60ft, which hides everything below atan(8/60) ~ 7.6 degrees.
+//
+// Both numbers are estimates. To calibrate: when the panel shows an aircraft
+// you cannot actually find above the opposite roofline, raise this; if planes
+// clear the roofline before the panel picks them up, lower it.
+#define MIN_ELEVATION_DEG   7.5f
+
+// Upper limit: how far up you can see before the wall or overhang above the
+// window cuts the view off. Lower this if you have a deep window reveal.
 #define MAX_ELEVATION_DEG  55.0f
 
-// Reject aircraft on the ground. Without these, a nearby airport's taxiing
-// traffic wins every time.
+// Reject aircraft that are on the ground. Newark is ~5nm away, so without
+// these the nearest "aircraft" is usually one taxiing at EWR.
 #define MIN_ALTITUDE_FT     500
 #define MIN_GROUNDSPEED_KT   40
 
@@ -62,6 +82,41 @@
 
 #define BRIGHTNESS_ACTIVE  128
 #define BRIGHTNESS_STALE    32
+
+// ----------------------------------------------------------------------------
+// Remote view control (homelab)
+// ----------------------------------------------------------------------------
+// Which page to show, read from the existing PocketBase on the homelab.
+// PocketBase's traefik router has no authentik middleware, so the board can
+// talk to its API directly - an ESP32 cannot do an OAuth redirect.
+//
+// The collection needs a public read rule; see docs/remote-state.md.
+// Set to "" to disable remote control entirely.
+#define REMOTE_STATE_URL \
+  "https://pocketbase.example.com/api/collections/ledboard_state/records?perPage=1"
+
+// How often to ask. This is a full TLS handshake to a public host, not a cheap
+// LAN request, so it is deliberately not sub-second. Five seconds keeps a web
+// UI feeling responsive without doubling the board's TLS churn.
+#define REMOTE_STATE_POLL_MS  5000UL
+
+// ----------------------------------------------------------------------------
+// Touch button (view cycling)
+// ----------------------------------------------------------------------------
+// ESP32 Trinity: HUB75 occupies most touch-capable GPIOs. The breakout leaves
+// T9 (GPIO32) and T8 (GPIO33). T9 is only free because displaySetup() moves
+// the E address line to GPIO18 - the matrix library defaults E to 32.
+#define TOUCH_PIN  T9
+
+// A press pulls the reading below this fraction of the idle baseline. Lower
+// the number to make the pad less sensitive.
+#define TOUCH_THRESHOLD_PCT   70
+#define TOUCH_DEBOUNCE_MS    400
+
+// Baselines below this mean nothing is attached to the pin (a floating touch
+// input reads near zero and would look permanently pressed), so touch stays
+// disabled and the board just runs the detail view.
+#define TOUCH_MIN_BASELINE    20
 
 // Identify ourselves to the free APIs. A generic/absent User-Agent gets a 403
 // from airplanes.live.

@@ -13,11 +13,46 @@ const int panel_chain = 1;
 
 MatrixPanel_I2S_DMA* dma_display = nullptr;
 
-static Flight currentFlight;
-static Route  currentRoute;
+static Flight     currentFlight;
+static Route      currentRoute;
+static FlightList currentList;
+static View       currentView  = VIEW_DETAIL;
+
 static unsigned long lastPollMs   = 0;
+static unsigned long lastRemoteMs = 0;
 static unsigned long lastTargetMs = 0;
 static bool          screenBlank  = false;
+static int           pollFailures = 0;
+
+static const char* viewName(View v) {
+  switch (v) {
+    case VIEW_DETAIL: return "detail";
+    case VIEW_LIST:   return "list";
+    case VIEW_RADAR:  return "radar";
+    default:          return "?";
+  }
+}
+
+// Draw whatever the current view is from cached state, so switching views
+// repaints immediately instead of waiting for the next poll.
+static void render(bool stale) {
+  switch (currentView) {
+    case VIEW_LIST:  uiShowList(currentList, currentFlight, stale);  break;
+    case VIEW_RADAR: uiShowRadar(currentList, currentFlight, stale); break;
+    case VIEW_DETAIL:
+    default:
+      if (currentFlight.valid) uiShowFlight(currentFlight, currentRoute, stale);
+      else uiShowMessage("No traffic", "in view", dma_display->color565(80, 80, 80));
+      break;
+  }
+}
+
+static void cycleView() {
+  currentView = (View)((currentView + 1) % VIEW_COUNT);
+  Serial.printf("[view] %s\n", viewName(currentView));
+  screenBlank = false;
+  render(millis() - lastTargetMs > STALE_AFTER_MS && currentFlight.valid);
+}
 
 void displaySetup() {
   HUB75_I2S_CFG mxconfig(panelResX, panelResY, panel_chain);
@@ -62,9 +97,13 @@ void setup() {
 
   currentFlight.valid = false;
   currentRoute.valid  = false;
+  currentList.count = currentList.totalInView = 0;
 
   displaySetup();
   uiBegin(dma_display);
+  // Calibrate touch with the panel already running, so the baseline includes
+  // the DMA noise it will have to reject.
+  touchBegin();
   connectWiFi();
 
   uiShowMessage("Scanning", "for traffic", dma_display->color565(0, 200, 255));
@@ -77,6 +116,43 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
+  // Input is checked every pass, not once per poll, so the panel reacts
+  // immediately rather than up to POLL_INTERVAL_MS later.
+  if (touchPressed()) cycleView();
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 'n' || c == 'N' || c == ' ') cycleView();   // cycle without a pad
+    else if (c == 't' || c == 'T') touchDebugDump(15000);
+  }
+
+  // Remote view control. Kept on its own timer so it stays responsive
+  // independently of the slower flight poll.
+  if (WiFi.status() == WL_CONNECTED &&
+      now - lastRemoteMs >= REMOTE_STATE_POLL_MS) {
+    lastRemoteMs = now;
+    RemoteState rs;
+    if (fetchRemoteState(rs)) {
+      bool dirty = false;
+
+      if (rs.view >= 0 && rs.view != currentView) {
+        currentView = (View)rs.view;
+        Serial.printf("[view] %s (remote)\n", viewName(currentView));
+        dirty = true;
+      }
+      if (rs.brightness >= 0 && (uint8_t)rs.brightness != uiGetBrightness()) {
+        Serial.printf("[bright] %d%s\n", rs.brightness,
+                      rs.brightness == 0 ? " (off)" : "");
+        uiSetBrightness((uint8_t)rs.brightness);
+        dirty = true;
+      }
+
+      if (dirty) {
+        screenBlank = false;
+        render(currentFlight.valid && now - lastTargetMs > STALE_AFTER_MS);
+      }
+    }
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi dropped, reconnecting");
     WiFi.reconnect();
@@ -85,13 +161,34 @@ void loop() {
   }
 
   if (now - lastPollMs < POLL_INTERVAL_MS) {
-    delay(50);
+    delay(20);
     return;
   }
   lastPollMs = now;
 
+  FlightList list;
+  TrackResult result = pollFlights(list);
+
+  // A failed poll says nothing about the sky, so don't let it age out the
+  // aircraft on screen. Repeated failures usually mean the association is
+  // wedged rather than that traffic stopped, so bounce WiFi.
+  if (result == TRACK_ERROR) {
+    if (++pollFailures >= 5) {
+      Serial.printf("[net] %d consecutive poll failures, reconnecting WiFi\n",
+                    pollFailures);
+      pollFailures = 0;
+      WiFi.disconnect();
+      delay(500);
+      WiFi.reconnect();
+    }
+    return;
+  }
+  pollFailures = 0;
+
+  currentList = list;
+
   Flight found;
-  if (findVisibleFlight(currentFlight, found)) {
+  if (result == TRACK_OK && selectFlight(list, currentFlight, found)) {
     // Only hit adsbdb when the aircraft actually changes.
     bool changed = !currentFlight.valid || strcmp(currentFlight.hex, found.hex) != 0;
     currentFlight = found;
@@ -107,13 +204,13 @@ void loop() {
                     currentRoute.valid ? currentRoute.destIata : "?");
     }
 
-    uiShowFlight(currentFlight, currentRoute, false);
+    render(false);
     return;
   }
 
   // Nothing in the window arc.
   if (!currentFlight.valid) {
-    uiShowMessage("No traffic", "in view", dma_display->color565(80, 80, 80));
+    render(false);
     return;
   }
 
@@ -127,6 +224,6 @@ void loop() {
   } else if (idle > STALE_AFTER_MS) {
     // Hold the last aircraft on screen, dimmed, so the panel is never blank
     // right after something passes.
-    uiShowFlight(currentFlight, currentRoute, true);
+    render(true);
   }
 }

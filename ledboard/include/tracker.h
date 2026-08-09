@@ -39,10 +39,30 @@ struct Route {
 // net_flights.cpp
 // ----------------------------------------------------------------------------
 
-// Poll airplanes.live and pick the most visible aircraft in the window arc.
-// Returns false when nothing qualifies. `current` is used for hysteresis and
-// may be an invalid Flight.
-bool findVisibleFlight(const Flight& current, Flight& out);
+enum TrackResult {
+  TRACK_OK,     // the poll succeeded and at least one aircraft qualifies
+  TRACK_NONE,   // poll succeeded, nothing qualifies -- an empty sky
+  TRACK_ERROR,  // the poll itself failed; says nothing about the sky
+};
+
+// Everything currently visible from the window, nearest first. The list view
+// renders the whole thing; the detail view renders one entry.
+#define MAX_TRACKED 10
+
+struct FlightList {
+  Flight items[MAX_TRACKED];
+  int    count;
+  int    totalInView;  // may exceed count when more qualify than we keep
+};
+
+// Poll airplanes.live and collect every aircraft visible from the window,
+// sorted by slant range.
+TrackResult pollFlights(FlightList& out);
+
+// Choose which entry the detail view should show. Prefers whatever is already
+// on screen unless something else is clearly closer, so the display doesn't
+// flap between two similar aircraft. Returns false for an empty list.
+bool selectFlight(const FlightList& list, const Flight& current, Flight& out);
 
 // Resolve callsign -> airline + origin/destination via adsbdb. Cached, so
 // repeat calls for the same callsign cost nothing.
@@ -66,10 +86,61 @@ const AirlineLogo* findLogo(const char* iata);
 uint16_t airlineColor(const char* iata);
 
 // ----------------------------------------------------------------------------
+// remote.cpp
+// ----------------------------------------------------------------------------
+
+// Settings the homelab can change while the board is running. Each field is
+// -1 when the endpoint did not specify it, which is what lets a document
+// carrying only "view" leave brightness alone and vice versa.
+struct RemoteState {
+  int view;        // a View, as int, to keep this header dependency-free
+  int brightness;  // 0..255; 0 means blank the panel but keep polling
+};
+
+// Ask the homelab for the current settings. Returns false when the feature is
+// disabled, the host is unreachable, or the payload is unusable -- in every
+// one of those cases the board keeps running with what it already had.
+bool fetchRemoteState(RemoteState& out);
+
+// ----------------------------------------------------------------------------
+// touch.cpp
+// ----------------------------------------------------------------------------
+
+// Print raw touch readings so a non-working pad can be diagnosed: touch it and
+// watch whether the number actually moves.
+void touchDebugDump(unsigned long durationMs);
+
+// Capacitive pad on one of the Trinity's broken-out touch pins. Call after the
+// panel is running so the baseline is measured with DMA noise present.
+void touchBegin();
+
+// True once per press, debounced. Safe to call when no pad is attached: the
+// baseline calibration simply never trips.
+bool touchPressed();
+
+// ----------------------------------------------------------------------------
 // ui.cpp
 // ----------------------------------------------------------------------------
 
+enum View {
+  VIEW_DETAIL = 0,  // one aircraft, logo + compass
+  VIEW_LIST,        // everything in the arc, 3x5 font
+  VIEW_RADAR,       // plan view, window arc pointing up
+  VIEW_COUNT
+};
+
 void uiBegin(MatrixPanel_I2S_DMA* panel);
+
+// Panel brightness for the active (non-stale) state, 0..255. 0 blanks the
+// panel entirely -- the board keeps polling, it just shows nothing.
+void uiSetBrightness(uint8_t brightness);
+uint8_t uiGetBrightness();
+
+// Blank the panel without forgetting what is being tracked.
+void uiBlank();
+
 void uiShowMessage(const char* line1, const char* line2, uint16_t color);
 void uiShowFlight(const Flight& f, const Route& r, bool stale);
+void uiShowList(const FlightList& list, const Flight& selected, bool stale);
+void uiShowRadar(const FlightList& list, const Flight& selected, bool stale);
 void uiClear();

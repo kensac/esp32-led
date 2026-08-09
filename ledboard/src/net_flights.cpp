@@ -27,8 +27,62 @@ static bool parseAltitude(JsonVariantConst v, int& outFt) {
   return false;
 }
 
-static bool httpGetJson(const char* url, JsonDocument& doc,
-                        const JsonDocument& filter) {
+// Largest body we will buffer. The 40nm feed runs ~35KB; the cap stops a
+// surprise response from exhausting the heap.
+static const size_t MAX_BODY_BYTES = 72 * 1024;
+static const unsigned long BODY_IDLE_TIMEOUT_MS = 10000;
+
+// Read the whole body into `buf` with an explicit idle timeout.
+//
+// Parsing straight off the TLS socket looks tidier but is unreliable here:
+// when the stream briefly runs dry ArduinoJson sees read() == -1, treats it as
+// end of document, and reports IncompleteInput. Draining the socket ourselves
+// makes the "no data yet" and "actually finished" cases distinguishable.
+static bool readBody(HTTPClient& http, uint8_t* buf, size_t cap, size_t& outLen) {
+  WiFiClient* stream = http.getStreamPtr();
+  if (!stream) return false;
+
+  int expected = http.getSize();   // -1 when the server does not send a length
+  size_t got = 0;
+  unsigned long lastData = millis();
+
+  while (got < cap) {
+    int avail = stream->available();
+    if (avail <= 0) {
+      bool done = expected > 0 && got >= (size_t)expected;
+      if (done) break;
+      if (!http.connected()) break;
+      if (millis() - lastData > BODY_IDLE_TIMEOUT_MS) {
+        Serial.printf("[http] body idle timeout at %u bytes\n", (unsigned)got);
+        break;
+      }
+      delay(2);
+      continue;
+    }
+
+    size_t want = (size_t)avail;
+    if (want > cap - got) want = cap - got;
+    int n = stream->readBytes(buf + got, want);
+    if (n <= 0) { delay(2); continue; }
+    got += (size_t)n;
+    lastData = millis();
+
+    if (expected > 0 && got >= (size_t)expected) break;
+  }
+
+  outLen = got;
+  if (expected > 0 && got < (size_t)expected) {
+    Serial.printf("[http] short read %u/%d\n", (unsigned)got, expected);
+    return false;
+  }
+  return got > 0;
+}
+
+// `retryable` distinguishes a transport hiccup worth another go from a
+// definitive answer like 404 (adsbdb's way of saying "callsign unknown").
+static bool httpGetJsonOnce(const char* url, JsonDocument& doc,
+                            const JsonDocument& filter, bool& retryable) {
+  retryable = true;
   WiFiClientSecure client;
   client.setInsecure();          // no cert pinning; these are public read-only APIs
   client.setTimeout(15000);
@@ -45,25 +99,70 @@ static bool httpGetJson(const char* url, JsonDocument& doc,
 
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
+    // A real HTTP status is a definitive answer. 404 from adsbdb just means
+    // the callsign is unknown; retrying would only waste a poll interval.
     Serial.printf("[http] %s -> %d\n", url, code);
+    retryable = (code < 0);      // negative codes are transport failures
     http.end();
     return false;
   }
 
-  // Filtered parse: memory scales with the fields we keep, not the response,
-  // which matters because a busy 40nm radius returns ~80 aircraft.
-  DeserializationError err =
-      deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-  http.end();
+  int expected = http.getSize();
+  size_t cap = (expected > 0) ? (size_t)expected + 1 : MAX_BODY_BYTES;
+  if (cap > MAX_BODY_BYTES) cap = MAX_BODY_BYTES;
 
-  if (err) {
-    Serial.printf("[json] %s\n", err.c_str());
+  uint8_t* buf = (uint8_t*)malloc(cap);
+  if (!buf) {
+    Serial.printf("[http] malloc %u failed (heap %u, max block %u)\n",
+                  (unsigned)cap, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    http.end();
     return false;
   }
-  return true;
+
+  size_t len = 0;
+  bool ok = readBody(http, buf, cap, len);
+  http.end();
+
+  if (ok) {
+    DeserializationError err =
+        deserializeJson(doc, buf, len, DeserializationOption::Filter(filter));
+    if (err) {
+      Serial.printf("[json] %s (%u bytes, heap %u)\n",
+                    err.c_str(), (unsigned)len, ESP.getFreeHeap());
+      ok = false;
+    }
+  }
+
+  free(buf);
+  return ok;
 }
 
-bool findVisibleFlight(const Flight& current, Flight& out) {
+static bool httpGetJson(const char* url, JsonDocument& doc,
+                        const JsonDocument& filter) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool retryable = true;
+    if (httpGetJsonOnce(url, doc, filter, retryable)) return true;
+    doc.clear();
+    if (!retryable) return false;
+    delay(800);   // let the old TLS session tear down before retrying
+  }
+  return false;
+}
+
+// Insert into a list kept sorted by slant range, dropping the farthest when
+// full. MAX_TRACKED is small, so a straight insertion beats sorting after.
+static void insertSorted(FlightList& list, const Flight& f) {
+  int pos = list.count;
+  while (pos > 0 && list.items[pos - 1].slantRangeNm > f.slantRangeNm) pos--;
+  if (pos >= MAX_TRACKED) return;
+
+  int last = (list.count < MAX_TRACKED) ? list.count : MAX_TRACKED - 1;
+  for (int i = last; i > pos; i--) list.items[i] = list.items[i - 1];
+  list.items[pos] = f;
+  if (list.count < MAX_TRACKED) list.count++;
+}
+
+TrackResult pollFlights(FlightList& out) {
   JsonDocument filter;
   JsonObject ac = filter["ac"].add<JsonObject>();
   ac["flight"]   = true;
@@ -81,16 +180,13 @@ bool findVisibleFlight(const Flight& current, Flight& out) {
            (double)OBS_LAT, (double)OBS_LON, SEARCH_RADIUS_NM);
 
   JsonDocument doc;
-  if (!httpGetJson(url, doc, filter)) return false;
+  if (!httpGetJson(url, doc, filter)) return TRACK_ERROR;
 
   JsonArrayConst list = doc["ac"].as<JsonArrayConst>();
-  if (list.isNull()) return false;
+  if (list.isNull()) return TRACK_ERROR;   // 200 OK but not the shape we expect
 
-  Flight best;    // closest qualifying aircraft overall
-  Flight matched; // the one already on screen, if it is still in view
-  best.valid = matched.valid = false;
-  float bestSlant = 1e9f;
-  int considered = 0;
+  out.count = 0;
+  out.totalInView = 0;
 
   for (JsonObjectConst a : list) {
     int altFt;
@@ -108,12 +204,16 @@ bool findVisibleFlight(const Flight& current, Flight& out) {
     float rel = fmodf(dir - WINDOW_HEADING_DEG + 540.0f, 360.0f) - 180.0f;
     if (fabsf(rel) > WINDOW_FOV_HALF_DEG) continue;
 
-    float altNm = altFt / FT_PER_NM;
+    // Height above the observer's eye, not above sea level: the panel is on a
+    // 6th floor, so the feed's MSL altitude overstates how high the aircraft
+    // sits relative to the window.
+    float altNm = (altFt - OBSERVER_ALT_FT) / FT_PER_NM;
+    if (altNm <= 0.0f) continue;                  // at or below eye level
     float elev  = degrees(atan2f(altNm, dst));
     if (elev < MIN_ELEVATION_DEG || elev > MAX_ELEVATION_DEG) continue;
 
     float slant = sqrtf(dst * dst + altNm * altNm);
-    considered++;
+    out.totalInView++;
 
     Flight cand;
     copyTrimmed(cand.callsign,     sizeof(cand.callsign),     a["flight"] | "");
@@ -130,33 +230,37 @@ bool findVisibleFlight(const Flight& current, Flight& out) {
     cand.verticalRateFpm = a["baro_rate"] | 0;
     cand.valid           = true;
 
-    if (slant < bestSlant) {
-      bestSlant = slant;
-      best = cand;
-    }
-
-    // Refresh the aircraft already on screen so its readings stay live even
-    // when it is no longer the closest.
-    if (current.valid && strcmp(current.hex, cand.hex) == 0) matched = cand;
+    insertSorted(out, cand);
   }
 
-  Serial.printf("[track] %d in view, best %s at %.1fnm rel %+.0f elev %.0f\n",
-                considered, best.valid ? best.callsign : "-",
-                best.valid ? best.slantRangeNm : 0.0f,
-                best.valid ? best.relBearingDeg : 0.0f,
-                best.valid ? best.elevationDeg : 0.0f);
+  Serial.printf("[track] %d in view (keeping %d), nearest %s at %.1fnm rel %+.0f elev %.0f\n",
+                out.totalInView, out.count,
+                out.count ? out.items[0].callsign : "-",
+                out.count ? out.items[0].slantRangeNm : 0.0f,
+                out.count ? out.items[0].relBearingDeg : 0.0f,
+                out.count ? out.items[0].elevationDeg : 0.0f);
 
-  // The aircraft on screen is still visible: hold it unless something else is
-  // clearly closer, so two similar targets don't swap every poll.
-  if (matched.valid) {
-    bool switchAway = best.valid && strcmp(best.hex, matched.hex) != 0 &&
-                      best.slantRangeNm < matched.slantRangeNm * SWITCH_HYSTERESIS;
-    out = switchAway ? best : matched;
+  return out.count > 0 ? TRACK_OK : TRACK_NONE;
+}
+
+bool selectFlight(const FlightList& list, const Flight& current, Flight& out) {
+  if (list.count == 0) return false;
+
+  // If the aircraft already on screen is still up there, refresh its readings
+  // and keep it unless something else is clearly closer. Without this the
+  // display flips between two similar targets on alternate polls.
+  for (int i = 0; i < list.count; i++) {
+    if (!current.valid || strcmp(current.hex, list.items[i].hex) != 0) continue;
+
+    const Flight& still = list.items[i];
+    const Flight& best  = list.items[0];
+    bool switchAway = strcmp(best.hex, still.hex) != 0 &&
+                      best.slantRangeNm < still.slantRangeNm * SWITCH_HYSTERESIS;
+    out = switchAway ? best : still;
     return true;
   }
 
-  if (!best.valid) return false;
-  out = best;
+  out = list.items[0];
   return true;
 }
 
