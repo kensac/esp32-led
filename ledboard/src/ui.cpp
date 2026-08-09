@@ -7,8 +7,8 @@
 // 64x64 layout
 //
 //   y  0..19   airline logo band (or brand-coloured IATA code)
-//   y 22       flight ident        UA2235
-//   y 31       route               SAN>SFO
+//   y 22       flight ident        UA2235          B739  <- type, 3x5, right
+//   y 31       route               SAN>SFO   (registration when route unknown)
 //   y 40       altitude            34000'      compass: centre (53,44) r=9,
 //   y 49       ground speed        480kt                 occupying x44..62
 //   y 56       distance + elevation 14nm 8
@@ -83,6 +83,18 @@ static void drawText(int x, int y, const char* s, uint16_t color) {
   gfx->setTextColor(color);
   gfx->setCursor(x, y);
   gfx->print(s);
+}
+
+// TomThumb metrics: 3px glyphs on a 4px advance, 6px line pitch.
+static const int TT_ADV = 4;
+
+// Draw `s` in the 3x5 font ending at `rightEdge`. `y` is the baseline.
+static void drawTinyRight(int rightEdge, int y, const char* s, uint16_t color) {
+  gfx->setFont(&TomThumb);
+  gfx->setTextColor(color);
+  gfx->setCursor(rightEdge - (int)strlen(s) * TT_ADV, y);
+  gfx->print(s);
+  gfx->setFont(NULL);
 }
 
 static void drawCentered(int y, const char* s, uint16_t color, uint8_t size) {
@@ -166,12 +178,22 @@ void uiShowFlight(const Flight& f, const Route& r, bool stale) {
   const char* ident = (r.valid && r.flightNumber[0]) ? r.flightNumber : f.callsign;
   drawText(0, ROW_IDENT, ident, stale ? COL_DIM : COL_IDENT);
 
+  // Airframe (B739, A21N) in the 3x5 font at the end of the ident row: the
+  // five 6x8 rows are full, and it reads as secondary next to the flight
+  // number. Baseline +6 centres it against the taller ident glyphs.
+  if (f.icaoType[0]) {
+    drawTinyRight(63, ROW_IDENT + 6, f.icaoType,
+                  stale ? COL_DIM : RGB(170, 140, 255));
+  }
+
   if (r.valid && (r.originIata[0] || r.destIata[0])) {
     snprintf(buf, sizeof(buf), "%s>%s",
              r.originIata[0] ? r.originIata : "?",
              r.destIata[0]   ? r.destIata   : "?");
   } else {
-    snprintf(buf, sizeof(buf), "%s", f.icaoType[0] ? f.icaoType : "-");
+    // No route known: the registration says more here than repeating the type
+    // that now sits on the row above.
+    snprintf(buf, sizeof(buf), "%s", f.registration[0] ? f.registration : "-");
   }
   drawText(0, ROW_ROUTE, buf, stale ? COL_DIM : COL_ROUTE);
 
@@ -209,15 +231,56 @@ void uiShowFlight(const Flight& f, const Route& r, bool stale) {
 // nine aircraft. Custom GFX fonts position by baseline, not by the top of the
 // glyph, hence the +5 offsets.
 // ----------------------------------------------------------------------------
-static const int TT_ADVANCE = 4;
 static const int TT_PITCH   = 6;
 static const int LIST_ROWS  = 9;
+
+// Column geometry. Numbers are right-aligned to their edge so the digits line
+// up down the table; the callsign is left-aligned from x=0. Gaps are 4px --
+// a full character cell -- because at 3px per glyph anything tighter reads as
+// one run-on string.
+//
+//   CODE      FL   NM D
+//   0        32-44 50-58 59
+static const int X_CODE  = 0;
+static const int X_FL_R  = 44;   // right edge of the flight-level digits
+static const int X_NM_R  = 58;   // right edge of the distance digits
+static const int X_DIR   = 59;   // single glyph: < ^ >
+static const int CODE_MAX = 7;   // ICAO callsigns run to 7 ("UAL444C")
+
+static const int LIST_HDR_Y  = 5;
+static const int LIST_ROW0_Y = 13;
+
+// Draw `s` ending at `rightEdge`, assuming TomThumb is already selected.
+static void drawRightAligned(int rightEdge, int y, const char* s, uint16_t color) {
+  gfx->setTextColor(color);
+  gfx->setCursor(rightEdge - (int)strlen(s) * TT_ADV, y);
+  gfx->print(s);
+}
 
 static uint16_t phaseColor(const Flight& f, bool stale) {
   if (stale) return COL_DIM;
   if (f.verticalRateFpm >  VERT_RATE_THRESHOLD_FPM) return COL_CLIMB;
   if (f.verticalRateFpm < -VERT_RATE_THRESHOLD_FPM) return COL_DESCEND;
   return RGB(210, 210, 210);
+}
+
+// A tiny aircraft: nose plus two swept-back wing strokes, pointing along the
+// direction of travel. A filled triangle this small just reads as a blob and a
+// bare dot carries no heading at all, so the chevron is the compromise -- it
+// fits in roughly 5px and the nose stays unambiguous.
+static void drawPlaneGlyph(int cx, int cy, float relTrackDeg,
+                           uint16_t body, uint16_t nose) {
+  float a = radians(relTrackDeg);
+  int nx = cx + (int)lroundf(sinf(a) * 2.2f);
+  int ny = cy - (int)lroundf(cosf(a) * 2.2f);
+
+  for (int s = -1; s <= 1; s += 2) {
+    float w = radians(relTrackDeg + 150.0f * s);
+    gfx->drawLine(nx, ny,
+                  cx + (int)lroundf(sinf(w) * 2.6f),
+                  cy - (int)lroundf(cosf(w) * 2.6f), body);
+  }
+  gfx->drawPixel(nx, ny, nose);
 }
 
 // Where to look, compressed to one character.
@@ -234,37 +297,59 @@ void uiShowList(const FlightList& list, const Flight& selected, bool stale) {
   gfx->setFont(&TomThumb);
   gfx->setTextSize(1);
 
-  char buf[24];
-  snprintf(buf, sizeof(buf), "IN VIEW %d", list.totalInView);
-  gfx->setTextColor(stale ? COL_DIM : RGB(0, 200, 255));
-  gfx->setCursor(0, 5);
-  gfx->print(buf);
-  gfx->drawFastHLine(0, 7, 64, stale ? COL_DIM : RGB(0, 70, 110));
+  char buf[16];
+  uint16_t hdr  = stale ? COL_DIM : RGB(0, 170, 220);
+  uint16_t rule = stale ? COL_DIM : RGB(0, 70, 110);
 
-  int rows = list.count < LIST_ROWS ? list.count : LIST_ROWS;
-  for (int i = 0; i < rows; i++) {
+  // Column headings.
+  gfx->setTextColor(hdr);
+  gfx->setCursor(X_CODE, LIST_HDR_Y);
+  gfx->print("CODE");
+  drawRightAligned(X_FL_R, LIST_HDR_Y, "FL", hdr);
+  drawRightAligned(X_NM_R, LIST_HDR_Y, "NM", hdr);
+  gfx->drawFastHLine(0, LIST_HDR_Y + 2, 64, rule);
+
+  // The list is window-only even though the poll now keeps all bearings for
+  // the radar, so out-of-window traffic is skipped here.
+  int drawn = 0;
+  for (int i = 0; i < list.count && drawn < LIST_ROWS; i++) {
     const Flight& f = list.items[i];
-    int y = 14 + i * TT_PITCH;
+    if (!f.inWindow) continue;
+
+    int y = LIST_ROW0_Y + drawn * TT_PITCH;
+    drawn++;
 
     // Highlight whichever aircraft the detail view is showing.
     bool isSel = selected.valid && strcmp(selected.hex, f.hex) == 0;
     if (isSel && !stale) gfx->fillRect(0, y - 5, 64, TT_PITCH, RGB(0, 40, 70));
 
-    // 15 columns: ident(6) alt-in-hundreds(3) distance(3) direction(1).
-    snprintf(buf, sizeof(buf), "%-6.6s%3d%3.0f%c",
-             f.callsign[0] ? f.callsign : f.registration,
-             f.altitudeFt / 100,
-             f.slantRangeNm,
-             bearingChar(f.relBearingDeg));
+    // CODE
+    snprintf(buf, sizeof(buf), "%.*s", CODE_MAX,
+             f.callsign[0] ? f.callsign : f.registration);
+    gfx->setTextColor(stale ? COL_DIM
+                            : (isSel ? RGB(255, 255, 255) : RGB(200, 200, 200)));
+    gfx->setCursor(X_CODE, y);
+    gfx->print(buf);
 
-    gfx->setTextColor(isSel && !stale ? RGB(255, 255, 255) : phaseColor(f, stale));
-    gfx->setCursor(0, y);
+    // FL, coloured by climb/descent so departures and arrivals separate at a
+    // glance down the column.
+    snprintf(buf, sizeof(buf), "%d", f.altitudeFt / 100);
+    drawRightAligned(X_FL_R, y, buf, phaseColor(f, stale));
+
+    // Distance, then where to look.
+    snprintf(buf, sizeof(buf), "%.0f", f.slantRangeNm);
+    drawRightAligned(X_NM_R, y, buf, stale ? COL_DIM : COL_DIST);
+
+    buf[0] = bearingChar(f.relBearingDeg);
+    buf[1] = '\0';
+    gfx->setTextColor(stale ? COL_DIM : RGB(160, 160, 160));
+    gfx->setCursor(X_DIR, y);
     gfx->print(buf);
   }
 
-  if (list.count == 0) {
+  if (drawn == 0) {
     gfx->setTextColor(COL_DIM);
-    gfx->setCursor(0, 30);
+    gfx->setCursor(X_CODE, 34);
     gfx->print("NOTHING IN VIEW");
   }
 
@@ -280,24 +365,42 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
 
   if (!beginFrame(stale)) return;
 
-  const int cx = 32, cy = 46, maxR = 40;   // observer near the bottom centre
-  uint16_t grid = stale ? COL_DIM : RGB(0, 60, 90);
+  // Full 360, so the observer sits at the centre of the panel. Up is the
+  // window heading (not north), which keeps it consistent with the compass
+  // needle in the detail view. Radius 25 leaves the outer ring clear of the
+  // labels on the top and bottom rows.
+  const int cx = 32, cy = 32, maxR = 25;
+  uint16_t grid   = stale ? COL_DIM : RGB(0, 50, 78);
+  uint16_t wedge  = stale ? COL_DIM : RGB(0, 95, 135);
 
-  // Range rings at a third and two thirds of the search radius.
+  // Range rings at a third, two thirds and the full search radius.
   gfx->drawCircle(cx, cy, maxR / 3, grid);
   gfx->drawCircle(cx, cy, (maxR * 2) / 3, grid);
   gfx->drawCircle(cx, cy, maxR, grid);
 
-  // Edges of the window's field of view.
+  // Cross hairs: ahead / behind / left / right of the window.
+  gfx->drawFastHLine(cx - maxR, cy, maxR * 2 + 1, grid);
+  gfx->drawFastVLine(cx, cy - maxR, maxR * 2 + 1, grid);
+
+  // The window's arc, brighter than the rest of the grid so the sector you can
+  // actually see out of stands out from the 240 degrees you cannot.
   for (int s = -1; s <= 1; s += 2) {
     float a = radians(WINDOW_FOV_HALF_DEG * s);
     gfx->drawLine(cx, cy,
                   cx + (int)lroundf(sinf(a) * maxR),
-                  cy - (int)lroundf(cosf(a) * maxR), grid);
+                  cy - (int)lroundf(cosf(a) * maxR), wedge);
   }
+  // Arc across the top joining those two edges.
+  for (float d = -WINDOW_FOV_HALF_DEG; d <= WINDOW_FOV_HALF_DEG; d += 3.0f) {
+    float a = radians(d);
+    gfx->drawPixel(cx + (int)lroundf(sinf(a) * maxR),
+                   cy - (int)lroundf(cosf(a) * maxR), wedge);
+  }
+
   gfx->drawPixel(cx, cy, stale ? COL_DIM : RGB(255, 255, 255));
 
-  for (int i = 0; i < list.count; i++) {
+  // Farthest first, so nearer aircraft overwrite them rather than the reverse.
+  for (int i = list.count - 1; i >= 0; i--) {
     const Flight& f = list.items[i];
     float r = (f.slantRangeNm / (float)SEARCH_RADIUS_NM) * maxR;
     if (r > maxR) r = maxR;
@@ -308,20 +411,35 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
     if (x < 0 || x > 63 || y < 0 || y > 63) continue;
 
     bool isSel = selected.valid && strcmp(selected.hex, f.hex) == 0;
-    if (isSel && !stale) {
-      // Ring the selected aircraft so it is findable among the dots.
-      gfx->drawCircle(x, y, 2, RGB(255, 255, 255));
-      gfx->drawPixel(x, y, RGB(255, 255, 255));
+
+    uint16_t body, nose;
+    if (f.inWindow) {
+      body = phaseColor(f, stale);                      // green up, orange down
+      nose = stale ? COL_DIM : RGB(255, 255, 255);
     } else {
-      gfx->drawPixel(x, y, phaseColor(f, stale));
+      // Out of the window: grey, so visible traffic reads first.
+      body = stale ? COL_DIM : RGB(100, 100, 100);
+      nose = stale ? COL_DIM : RGB(140, 140, 140);
     }
+
+    drawPlaneGlyph(x, y, f.relTrackDeg, body, nose);
+    if (isSel && !stale) gfx->drawCircle(x, y, 4, RGB(255, 255, 255));
   }
 
   gfx->setFont(&TomThumb);
-  gfx->setTextColor(stale ? COL_DIM : RGB(0, 200, 255));
-  gfx->setCursor(0, 5);
   char buf[20];
-  snprintf(buf, sizeof(buf), "%dNM %d", SEARCH_RADIUS_NM, list.totalInView);
+  gfx->setTextColor(stale ? COL_DIM : RGB(0, 170, 220));
+  gfx->setCursor(0, 5);
+  snprintf(buf, sizeof(buf), "%dNM 360", SEARCH_RADIUS_NM);
   gfx->print(buf);
+
+  // Totals: how many are up there against how many you could actually see.
+  gfx->setTextColor(stale ? COL_DIM : RGB(160, 160, 160));
+  gfx->setCursor(0, 63);
+  snprintf(buf, sizeof(buf), "%d AIR", list.count);
+  gfx->print(buf);
+
+  snprintf(buf, sizeof(buf), "%d VIS", list.totalInView);
+  drawRightAligned(64, 63, buf, stale ? COL_DIM : RGB(0, 200, 255));
   gfx->setFont(NULL);
 }

@@ -15,12 +15,16 @@ struct Flight {
   float distanceNm;      // ground distance from the observer
   float bearingDeg;      // true bearing observer -> aircraft
   float relBearingDeg;   // bearing relative to the window, -180..180, 0 = ahead
+  float relTrackDeg;     // direction of travel, same frame: 0 = flying away
   float elevationDeg;    // angle above the horizon
   float slantRangeNm;    // true line-of-sight distance
   int   altitudeFt;
   int   groundSpeedKt;
   int   verticalRateFpm; // >0 climbing (departure), <0 descending (arrival)
 
+  // Inside the window's bearing arc AND its elevation limits, i.e. actually
+  // seeable. The radar view plots everything; detail and list use only these.
+  bool  inWindow;
   bool  valid;
 };
 
@@ -45,18 +49,19 @@ enum TrackResult {
   TRACK_ERROR,  // the poll itself failed; says nothing about the sky
 };
 
-// Everything currently visible from the window, nearest first. The list view
-// renders the whole thing; the detail view renders one entry.
-#define MAX_TRACKED 10
+// Every airborne aircraft in range, nearest first -- all bearings, because the
+// radar view shows a full 360. Sized to cover roughly what a 40nm radius over
+// Hoboken actually returns (~36 airborne) so the sweep is not truncated.
+#define MAX_TRACKED 32
 
 struct FlightList {
   Flight items[MAX_TRACKED];
-  int    count;
-  int    totalInView;  // may exceed count when more qualify than we keep
+  int    count;        // entries stored, all bearings
+  int    totalInView;  // how many of those are inWindow
 };
 
-// Poll airplanes.live and collect every aircraft visible from the window,
-// sorted by slant range.
+// Poll airplanes.live and collect every airborne aircraft within range, sorted
+// by slant range, each tagged with whether it is inside the window.
 TrackResult pollFlights(FlightList& out);
 
 // Choose which entry the detail view should show. Prefers whatever is already

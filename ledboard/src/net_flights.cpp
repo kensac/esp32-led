@@ -174,6 +174,8 @@ TrackResult pollFlights(FlightList& out) {
   ac["baro_rate"] = true;   // climb/descent, i.e. departing vs arriving
   ac["dst"]      = true;
   ac["dir"]      = true;
+  ac["track"]        = true;   // direction of travel, for the radar glyphs
+  ac["true_heading"] = true;   // fallback when track is absent
 
   char url[128];
   snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.5f/%.5f/%d",
@@ -202,7 +204,6 @@ TrackResult pollFlights(FlightList& out) {
 
     // Bearing relative to the window, normalised to -180..180 (0 = straight out).
     float rel = fmodf(dir - WINDOW_HEADING_DEG + 540.0f, 360.0f) - 180.0f;
-    if (fabsf(rel) > WINDOW_FOV_HALF_DEG) continue;
 
     // Height above the observer's eye, not above sea level: the panel is on a
     // 6th floor, so the feed's MSL altitude overstates how high the aircraft
@@ -210,57 +211,87 @@ TrackResult pollFlights(FlightList& out) {
     float altNm = (altFt - OBSERVER_ALT_FT) / FT_PER_NM;
     if (altNm <= 0.0f) continue;                  // at or below eye level
     float elev  = degrees(atan2f(altNm, dst));
-    if (elev < MIN_ELEVATION_DEG || elev > MAX_ELEVATION_DEG) continue;
 
     float slant = sqrtf(dst * dst + altNm * altNm);
-    out.totalInView++;
+
+    // Bearing and elevation decide visibility, but no longer decide whether we
+    // keep the aircraft: the radar plots the full 360, so out-of-window traffic
+    // is stored and simply tagged.
+    bool inWindow = fabsf(rel) <= WINDOW_FOV_HALF_DEG &&
+                    elev >= MIN_ELEVATION_DEG &&
+                    elev <= MAX_ELEVATION_DEG;
+    if (inWindow) out.totalInView++;
 
     Flight cand;
     copyTrimmed(cand.callsign,     sizeof(cand.callsign),     a["flight"] | "");
     copyTrimmed(cand.registration, sizeof(cand.registration), a["r"]      | "");
     copyTrimmed(cand.icaoType,     sizeof(cand.icaoType),     a["t"]      | "");
     copyTrimmed(cand.hex,          sizeof(cand.hex),          a["hex"]    | "");
+    // Direction of travel. Not every aircraft reports `track`; fall back to
+    // magnetic-ish heading, then to the bearing from us so a glyph always has
+    // some orientation rather than defaulting to due north.
+    float trk;
+    if (a["track"].is<float>())              trk = a["track"].as<float>();
+    else if (a["true_heading"].is<float>())  trk = a["true_heading"].as<float>();
+    else                                     trk = dir;
+
     cand.distanceNm    = dst;
     cand.bearingDeg    = dir;
     cand.relBearingDeg = rel;
+    cand.relTrackDeg   = fmodf(trk - WINDOW_HEADING_DEG + 540.0f, 360.0f) - 180.0f;
     cand.elevationDeg  = elev;
     cand.slantRangeNm  = slant;
     cand.altitudeFt      = altFt;
     cand.groundSpeedKt   = (int)lroundf(gs);
     cand.verticalRateFpm = a["baro_rate"] | 0;
+    cand.inWindow        = inWindow;
     cand.valid           = true;
 
     insertSorted(out, cand);
   }
 
-  Serial.printf("[track] %d in view (keeping %d), nearest %s at %.1fnm rel %+.0f elev %.0f\n",
-                out.totalInView, out.count,
-                out.count ? out.items[0].callsign : "-",
-                out.count ? out.items[0].slantRangeNm : 0.0f,
-                out.count ? out.items[0].relBearingDeg : 0.0f,
-                out.count ? out.items[0].elevationDeg : 0.0f);
+  // The nearest aircraft overall is often behind you, so report the nearest
+  // one actually in the window -- that is what the detail view will show.
+  const Flight* lead = nullptr;
+  for (int i = 0; i < out.count; i++) {
+    if (out.items[i].inWindow) { lead = &out.items[i]; break; }
+  }
+
+  Serial.printf("[track] %d airborne (%d in window), nearest visible %s "
+                "at %.1fnm rel %+.0f elev %.0f\n",
+                out.count, out.totalInView,
+                lead ? lead->callsign : "-",
+                lead ? lead->slantRangeNm : 0.0f,
+                lead ? lead->relBearingDeg : 0.0f,
+                lead ? lead->elevationDeg : 0.0f);
 
   return out.count > 0 ? TRACK_OK : TRACK_NONE;
 }
 
 bool selectFlight(const FlightList& list, const Flight& current, Flight& out) {
-  if (list.count == 0) return false;
+  // The list now carries every bearing so the radar can draw a full 360, but
+  // the detail view must only ever show something actually out the window.
+  const Flight* best = nullptr;
+  for (int i = 0; i < list.count; i++) {
+    if (list.items[i].inWindow) { best = &list.items[i]; break; }   // sorted
+  }
+  if (!best) return false;
 
-  // If the aircraft already on screen is still up there, refresh its readings
+  // If the aircraft already on screen is still visible, refresh its readings
   // and keep it unless something else is clearly closer. Without this the
   // display flips between two similar targets on alternate polls.
   for (int i = 0; i < list.count; i++) {
-    if (!current.valid || strcmp(current.hex, list.items[i].hex) != 0) continue;
+    const Flight& f = list.items[i];
+    if (!f.inWindow) continue;
+    if (!current.valid || strcmp(current.hex, f.hex) != 0) continue;
 
-    const Flight& still = list.items[i];
-    const Flight& best  = list.items[0];
-    bool switchAway = strcmp(best.hex, still.hex) != 0 &&
-                      best.slantRangeNm < still.slantRangeNm * SWITCH_HYSTERESIS;
-    out = switchAway ? best : still;
+    bool switchAway = strcmp(best->hex, f.hex) != 0 &&
+                      best->slantRangeNm < f.slantRangeNm * SWITCH_HYSTERESIS;
+    out = switchAway ? *best : f;
     return true;
   }
 
-  out = list.items[0];
+  out = *best;
   return true;
 }
 
