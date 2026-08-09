@@ -358,7 +358,7 @@ void uiShowList(const FlightList& list, const Flight& selected, bool stale) {
 
 // ----------------------------------------------------------------------------
 // Radar view: plan position, window heading pointing up. Range rings are
-// scaled to SEARCH_RADIUS_NM and the shaded wedge is the window's arc.
+// scaled to the configured radius and the shaded wedge is the window's arc.
 // ----------------------------------------------------------------------------
 void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
   if (!gfx) return;
@@ -369,6 +369,7 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
   // window heading (not north), which keeps it consistent with the compass
   // needle in the detail view. Radius 25 leaves the outer ring clear of the
   // labels on the top and bottom rows.
+  const Settings& cfg = settings();
   const int cx = 32, cy = 32, maxR = 25;
   uint16_t grid   = stale ? COL_DIM : RGB(0, 50, 78);
   uint16_t wedge  = stale ? COL_DIM : RGB(0, 95, 135);
@@ -385,13 +386,13 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
   // The window's arc, brighter than the rest of the grid so the sector you can
   // actually see out of stands out from the 240 degrees you cannot.
   for (int s = -1; s <= 1; s += 2) {
-    float a = radians(WINDOW_FOV_HALF_DEG * s);
+    float a = radians(cfg.fovHalfDeg * s);
     gfx->drawLine(cx, cy,
                   cx + (int)lroundf(sinf(a) * maxR),
                   cy - (int)lroundf(cosf(a) * maxR), wedge);
   }
   // Arc across the top joining those two edges.
-  for (float d = -WINDOW_FOV_HALF_DEG; d <= WINDOW_FOV_HALF_DEG; d += 3.0f) {
+  for (float d = -cfg.fovHalfDeg; d <= cfg.fovHalfDeg; d += 3.0f) {
     float a = radians(d);
     gfx->drawPixel(cx + (int)lroundf(sinf(a) * maxR),
                    cy - (int)lroundf(cosf(a) * maxR), wedge);
@@ -402,7 +403,7 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
   // Farthest first, so nearer aircraft overwrite them rather than the reverse.
   for (int i = list.count - 1; i >= 0; i--) {
     const Flight& f = list.items[i];
-    float r = (f.slantRangeNm / (float)SEARCH_RADIUS_NM) * maxR;
+    float r = (f.slantRangeNm / (float)cfg.radiusNm) * maxR;
     if (r > maxR) r = maxR;
     float a = radians(f.relBearingDeg);
 
@@ -422,7 +423,13 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
       nose = stale ? COL_DIM : RGB(140, 140, 140);
     }
 
-    drawPlaneGlyph(x, y, f.relTrackDeg, body, nose);
+    if (cfg.radarGlyph == GLYPH_DOT) {
+      // One pixel each: no heading, but it stays readable when the sky is busy
+      // and chevrons would merge into a blob.
+      gfx->drawPixel(x, y, body);
+    } else {
+      drawPlaneGlyph(x, y, f.relTrackDeg, body, nose);
+    }
     if (isSel && !stale) gfx->drawCircle(x, y, 4, RGB(255, 255, 255));
   }
 
@@ -430,7 +437,7 @@ void uiShowRadar(const FlightList& list, const Flight& selected, bool stale) {
   char buf[20];
   gfx->setTextColor(stale ? COL_DIM : RGB(0, 170, 220));
   gfx->setCursor(0, 5);
-  snprintf(buf, sizeof(buf), "%dNM 360", SEARCH_RADIUS_NM);
+  snprintf(buf, sizeof(buf), "%dNM 360", cfg.radiusNm);
   gfx->print(buf);
 
   // Totals: how many are up there against how many you could actually see.

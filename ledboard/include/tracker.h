@@ -64,6 +64,33 @@ struct FlightList {
 // by slant range, each tagged with whether it is inside the window.
 TrackResult pollFlights(FlightList& out);
 
+// Runtime-tunable geometry. Seeded from config.h, then overridable from the
+// homelab, because getting these right means standing at the window and
+// comparing what the panel claims against what is actually up there.
+//
+// Everything derived from them -- relative bearing, relative track, inWindow
+// -- is computed during the poll, so changes take effect on the next one.
+enum RadarGlyph {
+  GLYPH_CHEVRON = 0,  // shows direction of travel; clusters when busy
+  GLYPH_DOT     = 1,  // one pixel each, stays legible on a crowded sky
+};
+
+struct Settings {
+  float headingDeg;    // compass heading the window faces, 0..360 true
+  float fovHalfDeg;    // half-width of the visible arc
+  float minElevDeg;    // below this it is behind the building opposite
+  float maxElevDeg;    // above this the window frame cuts it off
+  int   radiusNm;      // search radius, and the radar's outer ring
+  int   radarGlyph;    // a RadarGlyph
+};
+
+// Mutable singleton. Values are clamped on write, so a bad remote value
+// cannot wedge the board.
+Settings& settings();
+
+// Apply one field, clamped. Returns true if the value actually changed.
+bool applySetting(Settings& s, const char* field, float value);
+
 // Choose which entry the detail view should show. Prefers whatever is already
 // on screen unless something else is clearly closer, so the display doesn't
 // flap between two similar aircraft. Returns false for an empty list.
@@ -94,12 +121,20 @@ uint16_t airlineColor(const char* iata);
 // remote.cpp
 // ----------------------------------------------------------------------------
 
-// Settings the homelab can change while the board is running. Each field is
-// -1 when the endpoint did not specify it, which is what lets a document
-// carrying only "view" leave brightness alone and vice versa.
+// One poll of the homelab's settings document. Unspecified fields keep
+// whatever the board already had, so a document mentioning only one setting
+// leaves the rest alone. Floats use NaN as the "absent" marker because 0 is a
+// legitimate elevation angle; the ints use -1 because 0 is meaningful for
+// brightness and view.
 struct RemoteState {
-  int view;        // a View, as int, to keep this header dependency-free
-  int brightness;  // 0..255; 0 means blank the panel but keep polling
+  int   view;        // a View, as int, to keep this header dependency-free
+  int   brightness;  // 0..255; 0 means blank the panel but keep polling
+  int   radiusNm;    // <=0 when absent
+  int   radarGlyph;  // -1 when absent
+  float headingDeg;  // NaN when absent
+  float fovHalfDeg;
+  float minElevDeg;
+  float maxElevDeg;
 };
 
 // Ask the homelab for the current settings. Returns false when the feature is

@@ -20,6 +20,9 @@
 #define OBS_LON  -74.0060
 
 // Compass heading the window faces, degrees true. 0=N, 90=E, 180=S, 270=W.
+// This and the geometry below are only the STARTING values -- they can be
+// changed at runtime from the homelab (see docs/remote-state.md), which is the
+// practical way to tune them without a reflash per guess.
 #define WINDOW_HEADING_DEG  210.0f
 
 // Eye height above sea level, feet. 6th floor in Hoboken: roughly 15ft of
@@ -79,6 +82,11 @@
 #define POLL_INTERVAL_MS      6000UL   // airplanes.live allows 1 req/sec
 #define STALE_AFTER_MS       45000UL   // dim the panel after this with no target
 #define CLEAR_AFTER_MS      600000UL   // blank entirely after 10 min idle
+
+// Radar aircraft symbol: 0 = chevron pointing along the track, 1 = single
+// pixel. Chevrons show heading but merge into a blob when the sky is busy;
+// dots stay readable. Switchable at runtime from the homelab.
+#define RADAR_GLYPH_DEFAULT  0
 
 #define BRIGHTNESS_ACTIVE  128
 #define BRIGHTNESS_STALE    32

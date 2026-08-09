@@ -8,6 +8,71 @@
 
 static const float FT_PER_NM = 6076.12f;
 
+// ----------------------------------------------------------------------------
+// Runtime settings
+// ----------------------------------------------------------------------------
+// The radius ceiling is not arbitrary: the feed is ~35KB at 40nm and grows
+// with the area, so around 50nm it approaches MAX_BODY_BYTES. Past that the
+// body would be truncated and every poll would fail, so the clamp keeps the
+// board working rather than letting a slider break it.
+static const int   RADIUS_MIN_NM = 5;
+static const int   RADIUS_MAX_NM = 50;
+
+Settings& settings() {
+  static Settings s = {
+    WINDOW_HEADING_DEG,
+    WINDOW_FOV_HALF_DEG,
+    MIN_ELEVATION_DEG,
+    MAX_ELEVATION_DEG,
+    SEARCH_RADIUS_NM,
+    RADAR_GLYPH_DEFAULT,
+  };
+  return s;
+}
+
+static float clampf(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+bool applySetting(Settings& s, const char* field, float value) {
+  if (isnan(value)) return false;
+
+  if (!strcmp(field, "heading")) {
+    float v = fmodf(value, 360.0f);
+    if (v < 0) v += 360.0f;                 // accept -150 as 210
+    if (fabsf(v - s.headingDeg) < 0.01f) return false;
+    s.headingDeg = v;
+    return true;
+  }
+  if (!strcmp(field, "fov")) {
+    float v = clampf(value, 5.0f, 180.0f);  // 180 = see the whole hemisphere
+    if (fabsf(v - s.fovHalfDeg) < 0.01f) return false;
+    s.fovHalfDeg = v;
+    return true;
+  }
+  if (!strcmp(field, "min_elev")) {
+    float v = clampf(value, 0.0f, 80.0f);
+    if (v >= s.maxElevDeg) return false;    // never invert the window
+    if (fabsf(v - s.minElevDeg) < 0.01f) return false;
+    s.minElevDeg = v;
+    return true;
+  }
+  if (!strcmp(field, "max_elev")) {
+    float v = clampf(value, 1.0f, 90.0f);
+    if (v <= s.minElevDeg) return false;
+    if (fabsf(v - s.maxElevDeg) < 0.01f) return false;
+    s.maxElevDeg = v;
+    return true;
+  }
+  if (!strcmp(field, "radius_nm")) {
+    int v = (int)lroundf(clampf(value, RADIUS_MIN_NM, RADIUS_MAX_NM));
+    if (v == s.radiusNm) return false;
+    s.radiusNm = v;
+    return true;
+  }
+  return false;
+}
+
 // Copy a JSON string field into a fixed buffer, trimming the trailing spaces
 // airplanes.live pads callsigns with ("UAL2235 ").
 static void copyTrimmed(char* dst, size_t cap, const char* src) {
@@ -178,8 +243,9 @@ TrackResult pollFlights(FlightList& out) {
   ac["true_heading"] = true;   // fallback when track is absent
 
   char url[128];
+  const Settings& cfg = settings();
   snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.5f/%.5f/%d",
-           (double)OBS_LAT, (double)OBS_LON, SEARCH_RADIUS_NM);
+           (double)OBS_LAT, (double)OBS_LON, cfg.radiusNm);
 
   JsonDocument doc;
   if (!httpGetJson(url, doc, filter)) return TRACK_ERROR;
@@ -203,7 +269,7 @@ TrackResult pollFlights(FlightList& out) {
     float dir = a["dir"].as<float>();
 
     // Bearing relative to the window, normalised to -180..180 (0 = straight out).
-    float rel = fmodf(dir - WINDOW_HEADING_DEG + 540.0f, 360.0f) - 180.0f;
+    float rel = fmodf(dir - cfg.headingDeg + 540.0f, 360.0f) - 180.0f;
 
     // Height above the observer's eye, not above sea level: the panel is on a
     // 6th floor, so the feed's MSL altitude overstates how high the aircraft
@@ -217,9 +283,9 @@ TrackResult pollFlights(FlightList& out) {
     // Bearing and elevation decide visibility, but no longer decide whether we
     // keep the aircraft: the radar plots the full 360, so out-of-window traffic
     // is stored and simply tagged.
-    bool inWindow = fabsf(rel) <= WINDOW_FOV_HALF_DEG &&
-                    elev >= MIN_ELEVATION_DEG &&
-                    elev <= MAX_ELEVATION_DEG;
+    bool inWindow = fabsf(rel) <= cfg.fovHalfDeg &&
+                    elev >= cfg.minElevDeg &&
+                    elev <= cfg.maxElevDeg;
     if (inWindow) out.totalInView++;
 
     Flight cand;
@@ -238,7 +304,7 @@ TrackResult pollFlights(FlightList& out) {
     cand.distanceNm    = dst;
     cand.bearingDeg    = dir;
     cand.relBearingDeg = rel;
-    cand.relTrackDeg   = fmodf(trk - WINDOW_HEADING_DEG + 540.0f, 360.0f) - 180.0f;
+    cand.relTrackDeg   = fmodf(trk - cfg.headingDeg + 540.0f, 360.0f) - 180.0f;
     cand.elevationDeg  = elev;
     cand.slantRangeNm  = slant;
     cand.altitudeFt      = altFt;

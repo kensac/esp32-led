@@ -13,14 +13,30 @@ about five seconds.
 
 **Name:** `ledboard_state` — a plain *base* collection.
 
-| Field | Type | Notes |
-|---|---|---|
-| `view` | select (single) | options exactly: `detail`, `list`, `radar` |
-| `brightness` | number | 0–255 integer. **0 blanks the panel** but the board keeps polling |
+| Field | Type | Range | Notes |
+|---|---|---|---|
+| `view` | select (single) | `detail` `list` `radar` | which page is shown |
+| `brightness` | number | 0–255 | **0 blanks the panel**, board keeps polling |
+| `heading` | number | 0–360 | compass heading the window faces, degrees true |
+| `fov` | number | 5–180 | **half**-width of the visible arc; 60 gives a 120° window |
+| `min_elev` | number | 0–80 | below this it is behind the building opposite |
+| `max_elev` | number | 1–90 | above this the window frame cuts it off |
+| `radius_nm` | number | 5–50 | search radius and the radar's outer ring |
+| `radar_style` | select (single) | `chevron` `dot` | aircraft symbol on the radar |
 
-A `select` field is suggested over free text so the UI can render three
-buttons and PocketBase rejects typos. A plain `text` field works identically
-as far as the firmware is concerned.
+`select` is suggested over free text for `view` and `radar_style` so the UI can
+render buttons and PocketBase rejects typos; plain `text` works identically as
+far as the firmware is concerned.
+
+Every field is optional. A record carrying only `brightness` leaves everything
+else alone, so the UI can PATCH one value at a time.
+
+Starting values matching the current firmware defaults:
+
+```json
+{ "view": "detail", "brightness": 128, "heading": 210, "fov": 60,
+  "min_elev": 7.5, "max_elev": 55, "radius_nm": 40, "radar_style": "chevron" }
+```
 
 **Create exactly one record.** The firmware requests `?perPage=1` and reads
 `items[0]`; extra records are ignored, and which one wins is not defined.
@@ -105,6 +121,40 @@ A bare object is also accepted, so any equivalent endpoint works:
 
 Out-of-range numbers are clamped. The stale-aircraft dim state scales to a
 quarter of whatever brightness is set, so dimming at night dims that too.
+
+**Window geometry** — `heading`, `fov`, `min_elev`, `max_elev`, `radius_nm`.
+
+These decide which aircraft count as visible, and they are the ones worth
+tuning by standing at the window and comparing what the panel claims against
+what is actually up there.
+
+- `heading` is degrees **true**, not magnetic — there is roughly 13° of
+  westerly declination in this area, so a phone compass reading needs that
+  added. Negative values and values over 360 are wrapped, so `-150` = `210`.
+- `fov` is the **half**-width. 60 means a 120° arc.
+- `min_elev` is the one doing the most work here: the building opposite is the
+  same height, so it hides everything below roughly 7.5°. Raise it if the panel
+  shows aircraft you cannot find above the opposite roofline; lower it if
+  planes clear the roofline before the panel notices them.
+- `radius_nm` is clamped to **50**. That is not arbitrary — the feed is about
+  35KB at 40nm and grows with area, so beyond ~50nm the response would exceed
+  the board's read buffer and every poll would fail. The clamp keeps a slider
+  from breaking the display.
+
+Changing any of these forces an immediate re-poll rather than waiting out the
+6s cycle, because `inWindow`, relative bearing and relative track are all
+computed during the poll.
+
+Contradictory values are ignored rather than applied: `min_elev` at or above
+`max_elev` is rejected, so the window can never be inverted into showing
+nothing.
+
+**`radar_style`** — the aircraft symbol on the radar view.
+
+| Value | Effect |
+|---|---|
+| `chevron` | small aircraft pointing along its track. Shows heading, but merges into a blob when the sky is busy |
+| `dot` | one pixel each. No heading, but stays legible at high density |
 
 ## Forward compatibility
 

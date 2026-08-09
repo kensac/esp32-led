@@ -109,8 +109,8 @@ void setup() {
   uiShowMessage("Scanning", "for traffic", dma_display->color565(0, 200, 255));
   Serial.printf("Observer %.5f,%.5f window %.0fdeg +/-%.0f radius %dnm\n",
                 (double)OBS_LAT, (double)OBS_LON,
-                (double)WINDOW_HEADING_DEG, (double)WINDOW_FOV_HALF_DEG,
-                SEARCH_RADIUS_NM);
+                (double)settings().headingDeg, (double)settings().fovHalfDeg,
+                settings().radiusNm);
 }
 
 void loop() {
@@ -143,6 +143,32 @@ void loop() {
         Serial.printf("[bright] %d%s\n", rs.brightness,
                       rs.brightness == 0 ? " (off)" : "");
         uiSetBrightness((uint8_t)rs.brightness);
+        dirty = true;
+      }
+
+      if (rs.radarGlyph >= 0 && rs.radarGlyph != settings().radarGlyph) {
+        settings().radarGlyph = rs.radarGlyph;
+        Serial.printf("[cfg] radar_style %s\n",
+                      rs.radarGlyph == GLYPH_DOT ? "dot" : "chevron");
+        dirty = true;
+      }
+
+      // Window geometry. inWindow, relative bearing and relative track are all
+      // derived during the poll, so a change here needs a fresh one to take
+      // effect -- force it rather than leave the compass wrong for 6s.
+      Settings& s = settings();
+      bool geom = false;
+      geom |= applySetting(s, "heading",   rs.headingDeg);
+      geom |= applySetting(s, "fov",       rs.fovHalfDeg);
+      geom |= applySetting(s, "min_elev",  rs.minElevDeg);
+      geom |= applySetting(s, "max_elev",  rs.maxElevDeg);
+      geom |= applySetting(s, "radius_nm",
+                           rs.radiusNm > 0 ? (float)rs.radiusNm : NAN);
+      if (geom) {
+        Serial.printf("[cfg] heading %.0f fov +/-%.0f elev %.1f..%.0f radius %dnm\n",
+                      s.headingDeg, s.fovHalfDeg, s.minElevDeg, s.maxElevDeg,
+                      s.radiusNm);
+        lastPollMs = 0;          // re-poll on the next loop pass
         dirty = true;
       }
 

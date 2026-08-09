@@ -53,6 +53,13 @@ static int lastFailCode = 0;
 
 // Pull the recognised settings out of one record/object. Absent fields are
 // left as -1 so a partial document only changes what it mentions.
+// Read one optional number. Returns NaN when the field is absent or not a
+// number, which is what marks a setting as "leave alone".
+static float numberOrNan(JsonVariantConst v) {
+  if (v.is<float>() || v.is<int>()) return v.as<float>();
+  return NAN;
+}
+
 static bool extractState(JsonVariantConst src, RemoteState& out) {
   if (src.isNull()) return false;
   bool any = false;
@@ -68,12 +75,36 @@ static bool extractState(JsonVariantConst src, RemoteState& out) {
     out.brightness = n;   // 0 is meaningful: blank the panel, keep polling
     any = true;
   }
+
+  out.headingDeg = numberOrNan(src["heading"]);
+  out.fovHalfDeg = numberOrNan(src["fov"]);
+  out.minElevDeg = numberOrNan(src["min_elev"]);
+  out.maxElevDeg = numberOrNan(src["max_elev"]);
+  if (!isnan(out.headingDeg) || !isnan(out.fovHalfDeg) ||
+      !isnan(out.minElevDeg) || !isnan(out.maxElevDeg)) any = true;
+
+  JsonVariantConst r = src["radius_nm"];
+  if (r.is<int>() || r.is<float>()) { out.radiusNm = r.as<int>(); any = true; }
+
+  JsonVariantConst g = src["radar_style"];
+  if (g.is<const char*>()) {
+    const char* t = g.as<const char*>();
+    if (!strcasecmp(t, "chevron")) { out.radarGlyph = GLYPH_CHEVRON; any = true; }
+    else if (!strcasecmp(t, "dot") || !strcasecmp(t, "dots")) {
+      out.radarGlyph = GLYPH_DOT; any = true;
+    }
+  } else if (g.is<int>()) {
+    int n = g.as<int>();
+    if (n == GLYPH_CHEVRON || n == GLYPH_DOT) { out.radarGlyph = n; any = true; }
+  }
+
   return any;
 }
 
 bool fetchRemoteState(RemoteState& out) {
-  out.view = -1;
-  out.brightness = -1;
+  out.view = out.brightness = out.radiusNm = out.radarGlyph = -1;
+  out.headingDeg = out.fovHalfDeg = NAN;
+  out.minElevDeg = out.maxElevDeg = NAN;
   if (strlen(REMOTE_STATE_URL) == 0) return false;   // feature disabled
   if (WiFi.status() != WL_CONNECTED) return false;
 
