@@ -39,6 +39,8 @@ static const uint16_t COL_ALT   = RGB(255, 180,  40);
 static const uint16_t COL_SPEED = RGB(255, 120,  30);
 static const uint16_t COL_DIST  = RGB( 60, 240, 110);
 static const uint16_t COL_DIM   = RGB( 70,  70,  70);
+static const uint16_t COL_CLIMB   = RGB( 60, 230,  90);  // departing
+static const uint16_t COL_DESCEND = RGB(255, 110,  40);  // arriving
 
 void uiBegin(MatrixPanel_I2S_DMA* panel) {
   gfx = panel;
@@ -145,8 +147,20 @@ void uiShowFlight(const Flight& f, const Route& r, bool stale) {
   }
   drawText(0, ROW_ROUTE, buf, stale ? COL_DIM : COL_ROUTE);
 
-  snprintf(buf, sizeof(buf), "%d'", f.altitudeFt);
-  drawText(0, ROW_ALT, buf, stale ? COL_DIM : COL_ALT);
+  // Altitude, with a climb/descent arrow so a departure reads differently from
+  // an arrival at a glance. \x18 and \x19 are the up/down arrows in the default
+  // GFX font.
+  uint16_t altColor = COL_ALT;
+  char arrow = ' ';
+  if (f.verticalRateFpm > VERT_RATE_THRESHOLD_FPM) {
+    arrow = '\x18';
+    altColor = COL_CLIMB;
+  } else if (f.verticalRateFpm < -VERT_RATE_THRESHOLD_FPM) {
+    arrow = '\x19';
+    altColor = COL_DESCEND;
+  }
+  snprintf(buf, sizeof(buf), "%d'%c", f.altitudeFt, arrow);
+  drawText(0, ROW_ALT, buf, stale ? COL_DIM : altColor);
 
   snprintf(buf, sizeof(buf), "%dkt", f.groundSpeedKt);
   drawText(0, ROW_SPEED, buf, stale ? COL_DIM : COL_SPEED);

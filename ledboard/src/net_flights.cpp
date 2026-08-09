@@ -70,8 +70,9 @@ bool findVisibleFlight(const Flight& current, Flight& out) {
   ac["r"]        = true;
   ac["t"]        = true;
   ac["hex"]      = true;
-  ac["alt_baro"] = true;
-  ac["gs"]       = true;
+  ac["alt_baro"]  = true;
+  ac["gs"]        = true;
+  ac["baro_rate"] = true;   // climb/descent, i.e. departing vs arriving
   ac["dst"]      = true;
   ac["dir"]      = true;
 
@@ -124,9 +125,10 @@ bool findVisibleFlight(const Flight& current, Flight& out) {
     cand.relBearingDeg = rel;
     cand.elevationDeg  = elev;
     cand.slantRangeNm  = slant;
-    cand.altitudeFt    = altFt;
-    cand.groundSpeedKt = (int)lroundf(gs);
-    cand.valid         = true;
+    cand.altitudeFt      = altFt;
+    cand.groundSpeedKt   = (int)lroundf(gs);
+    cand.verticalRateFpm = a["baro_rate"] | 0;
+    cand.valid           = true;
 
     if (slant < bestSlant) {
       bestSlant = slant;

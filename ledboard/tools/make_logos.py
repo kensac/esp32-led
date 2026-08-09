@@ -21,12 +21,22 @@ handled in src/airlines.cpp. You only need artwork for carriers you actually
 see out the window.
 """
 
+import colorsys
 import os
 import re
 import sys
 
 BAND_W = 64
 BAND_H = 20
+
+# Most airline wordmarks are dark navy on transparent, which is close to
+# invisible on a panel whose background is unlit LEDs. Lift every pixel's
+# value (HSV V) toward full brightness while preserving hue and saturation,
+# so United's navy becomes a readable blue and Delta's already-bright red
+# widget is left alone.
+VALUE_GAIN  = 1.45
+VALUE_FLOOR = 0.72
+ALPHA_CUTOFF = 16
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO_DIR = os.path.join(HERE, "logos")
@@ -53,13 +63,29 @@ def rgb565(r, g, b):
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 
 
+def brighten(img):
+    """Lift dark pixels so the logo reads against unlit LEDs."""
+    px = img.load()
+    for y in range(img.height):
+        for x in range(img.width):
+            r, g, b, a = px[x, y]
+            if a < ALPHA_CUTOFF:
+                px[x, y] = (0, 0, 0, 0)
+                continue
+            h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            v = min(1.0, max(v * VALUE_GAIN, VALUE_FLOOR))
+            r2, g2, b2 = colorsys.hsv_to_rgb(h, s, v)
+            px[x, y] = (int(r2 * 255), int(g2 * 255), int(b2 * 255), a)
+    return img
+
+
 def convert(path, iata, Image):
     img = Image.open(path).convert("RGBA")
 
     scale = min(BAND_W / img.width, BAND_H / img.height)
     w = max(1, min(BAND_W, int(round(img.width * scale))))
     h = max(1, min(BAND_H, int(round(img.height * scale))))
-    img = img.resize((w, h), Image.LANCZOS)
+    img = brighten(img.resize((w, h), Image.LANCZOS))
 
     # Flatten onto black: the panel has no alpha channel.
     flat = Image.new("RGB", (w, h), (0, 0, 0))

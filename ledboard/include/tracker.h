@@ -19,6 +19,7 @@ struct Flight {
   float slantRangeNm;    // true line-of-sight distance
   int   altitudeFt;
   int   groundSpeedKt;
+  int   verticalRateFpm; // >0 climbing (departure), <0 descending (arrival)
 
   bool  valid;
 };

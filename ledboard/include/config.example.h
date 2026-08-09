@@ -45,6 +45,10 @@
 #define MIN_ALTITUDE_FT     500
 #define MIN_GROUNDSPEED_KT   40
 
+// Vertical speed, ft/min, past which an aircraft counts as climbing (departing)
+// or descending (arriving) rather than in level cruise.
+#define VERT_RATE_THRESHOLD_FPM  300
+
 // A new candidate must be this much closer (slant range) than the one already
 // on screen before we switch, so two similar aircraft don't flip back and forth.
 #define SWITCH_HYSTERESIS  0.85f
