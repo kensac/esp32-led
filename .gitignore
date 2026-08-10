@@ -15,3 +15,5 @@ ledboard/tools/logos/*.png
 .vscode/launch.json
 .vscode/ipch
 ledboard/tools/preview.png
+__pycache__/
+*.pyc
