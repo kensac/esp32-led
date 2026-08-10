@@ -8,8 +8,9 @@ Usage:
 Logos come from pics.avs.io, which serves airline marks by IATA code at an
 arbitrary size with a transparent background and needs no API key.
 
-These are airline trademarks. Rendering them on a personal desk display is
-ordinary nominative use; don't redistribute the generated header.
+These are airline trademarks, used here to identify the airline being shown.
+The downloaded artwork is committed so a clone can regenerate the header
+without re-fetching.
 
 After fetching, run tools/make_logos.py to convert them into the C header.
 """
