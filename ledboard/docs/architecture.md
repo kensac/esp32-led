@@ -30,7 +30,9 @@ esp32-led/
     │   ├── make_logos.py         PNG → RGB565 C header
     │   ├── preview_views.py      renders views on the host, pixel-accurate
     │   └── logos/                GITIGNORED source PNGs
-    ├── docs/remote-state.md      PocketBase schema + field semantics
+    ├── docs/
+    │   ├── architecture.md      this file
+    │   └── remote-state.md      PocketBase schema + field semantics
     └── examples/gif_display/     previous firmware, not compiled
 ```
 
@@ -144,7 +146,7 @@ service — chosen because its traefik router carries no `authentik@file`
 middleware, so it answers with its own API directly. An ESP32 cannot complete
 an OAuth redirect.
 
-Full schema and field semantics: **`ledboard/docs/remote-state.md`**.
+Full schema and field semantics: **`remote-state.md`**, alongside this file.
 
 Fields: `view`, `brightness` (0 = off but keep polling), `heading`, `fov`,
 `min_elev`, `max_elev`, `radius_nm`, `radar_style`.
@@ -289,8 +291,8 @@ ring, both before flashing.
 
 ## When you're new and asked to do something
 
-1. Read this file, then `ledboard/docs/remote-state.md` if the task touches
-   remote settings.
+1. Read this file, then `remote-state.md` if the task touches remote settings.
+   Paths below are relative to the repo root, not to this directory.
 2. **Verify on hardware.** The board is usually plugged in; a build that
    compiles proves very little here. Soak for a few minutes and count crashes —
    two separate reboot loops in this project's history looked fine for 30
