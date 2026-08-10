@@ -157,8 +157,8 @@ the board running on what it already had, logging once per state change rather
 than per poll.
 
 > **Status: the collection does not exist yet.** Creating it needs PocketBase
-> superuser credentials, and per the homelab repo's own guidance
-> production changes go through the user. The board currently gets a 404 and
+> superuser credentials, and per the homelab repo's own guidance production
+> changes go through the user. The board currently gets a 404 and
 > runs on `config.h` defaults. **The parse path has never seen a 200 response.**
 
 ## Build, flash, monitor

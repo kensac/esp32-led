@@ -41,8 +41,6 @@ Starting values matching the current firmware defaults:
 **Create exactly one record.** The firmware requests `?perPage=1` and reads
 `items[0]`; extra records are ignored, and which one wins is not defined.
 
-Sensible starting values: `view = detail`, `brightness = 128`.
-
 ## API rules — the part that matters
 
 In PocketBase an **empty** rule means "anyone", and `null` (the default, shown
@@ -74,7 +72,8 @@ Options, roughly in order of effort:
    read public.
 
 I have not created the collection — that needs superuser credentials I do not
-have, and per the homelab repo's own guidance production changes go through you.
+have, and per the homelab repo's own guidance production changes go through
+you.
 
 ## What the firmware requests
 
