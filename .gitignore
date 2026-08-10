@@ -14,3 +14,4 @@ ledboard/tools/logos/*.png
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+ledboard/tools/preview.png
