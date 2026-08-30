@@ -71,9 +71,11 @@ Options, roughly in order of effort:
 3. Put the write behind authentik on a separate hostname and leave only the
    read public.
 
-I have not created the collection — that needs superuser credentials I do not
-have, and per the homelab repo's own guidance production changes go through
-you.
+**This is now live.** The collection exists and the portfolio's `/ledboard`
+panel creates and writes it (a one-time in-browser setup form that takes
+superuser credentials and never stores them), so this no longer needs anyone to
+hold a password. The board has been observed applying real values from a 200
+response. See `personal-portfolio/docs/ledboard.md` for the panel side.
 
 ## What the firmware requests
 

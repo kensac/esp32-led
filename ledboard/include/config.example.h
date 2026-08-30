@@ -144,3 +144,122 @@
 // community feeds; if this one closes too, opendata.adsb.fi is the next
 // candidate (its path is /api/v2/point).
 #define FLIGHT_API_BASE  "https://api.adsb.lol/v2/point"
+
+// ----------------------------------------------------------------------------
+// Self-heal (health.cpp)
+// ----------------------------------------------------------------------------
+// Nothing can reach the board: the apartment WiFi blocks client-to-client
+// traffic, so every recovery has to be the board's own decision. These are the
+// thresholds for that. See the comment block at the top of health.cpp for why
+// there are three separate guards rather than one.
+
+// Task watchdog, seconds. Must clear the WORST-case loop pass, not the typical
+// one: a single pass can do a settings poll, a flight poll and a route lookup
+// back to back, each with an 8s HTTP timeout on top of a TLS handshake. Set
+// this too low and the board reboots itself on a slow day, which is the same
+// symptom it is meant to cure.
+#define WATCHDOG_TIMEOUT_S  60
+
+// Restart if no flight poll has SUCCEEDED in this long. This is the guard that
+// catches the real-world failure: loop() still running and feeding the
+// watchdog, but every poll failing, which from the window looks exactly like a
+// hang. An empty sky counts as success -- it is a valid answer from a working
+// feed. 10 minutes is well past the 5-failure WiFi bounce already in loop().
+#define POLL_LIVENESS_TIMEOUT_MS  600000UL
+
+// Heap floor. No PSRAM here, so total-free is not the whole story and the
+// largest contiguous block is checked too: days of churn can leave plenty free
+// but nothing big enough for a TLS handshake, and a restart is the only
+// defragmenter available.
+//
+// MEASURED, not guessed. During a busy poll (86KB feed, ~110 aircraft) the
+// board legitimately runs down to ~92KB free and a largest block of ~45KB.
+// An earlier draft of this file used 60000 for the block floor, which sits
+// ABOVE that normal working low -- it would have restarted a perfectly healthy
+// board every busy evening, manufacturing the exact fault it exists to catch.
+// These are set below the observed working range, so they mean "something is
+// actually wrong", not "the board is busy".
+#define MIN_FREE_HEAP_BYTES      30000
+#define MIN_LARGEST_BLOCK_BYTES  25000
+
+// Consecutive low readings before restarting, and how often to take one.
+// The interval is load-bearing, not a tuning knob: healthTick() runs every loop
+// pass and the idle path only delays 20ms, so without it a "streak" of 10 would
+// span a fifth of a second and one TLS handshake's transient allocation could
+// trip it. At 1s apart, 10 means "low for ten seconds".
+#define HEAP_CHECK_INTERVAL_MS  1000UL
+#define LOW_HEAP_STREAK  10
+
+// How long to let the log shipper push the reason line before the radio dies
+// with it. Best-effort -- it must never prevent the restart.
+#define HEALTH_RESTART_FLUSH_MS  2000UL
+
+// ----------------------------------------------------------------------------
+// Log shipping (net_logs.cpp)
+// ----------------------------------------------------------------------------
+// The board batches its log and pushes it to the homelab's Loki so the panel
+// can be debugged from Grafana instead of from a USB cable. Push, not scrape:
+// Prometheus and Loki both live on the tailnet and neither can reach in here.
+//
+// Set to "" to disable shipping entirely; the board then just logs to serial.
+#define LOG_PUSH_URL  "https://ingest.kanishksachdev.com/loki/api/v1/push"
+
+// Sent verbatim as the Authorization header. A microcontroller cannot complete
+// an OAuth redirect -- the same constraint that put the remote settings on
+// PocketBase -- so this has to be a static credential. Taking the whole header
+// value rather than a user/password pair means switching between "Basic <b64>"
+// and "Bearer <token>" is a config edit, not a firmware change.
+//
+// base64("ledboard-trinity:<secret>"). The username is the DEVICE id and gets
+// one htpasswd entry of its own on the homelab side, so a credential can be
+// revoked for this board alone; the secret lives in Infisical
+// (HETZNER_LOKI_INGEST_USERS) and is per-device, never shared.
+//
+// Note the ingest router matches Path(), not PathPrefix() -- exactly
+// /loki/api/v1/push and nothing else, so this credential cannot read anything
+// back out of Loki even if it leaks.
+#define LOG_PUSH_AUTH  "Basic REPLACE_ME"
+
+// Loki stream labels. Keep these low-cardinality: a label per device is right,
+// a label per flight would blow up the index.
+#define LOG_PUSH_JOB   "ledboard"
+#define LOG_PUSH_HOST  "trinity"
+
+// One TLS handshake per push, so this is deliberately not chatty. Logs are for
+// after-the-fact diagnosis, not live tailing.
+#define LOG_PUSH_INTERVAL_MS  30000UL
+
+// Ring buffer. Overflow drops the OLDEST lines and records how many, because
+// the newest lines are the ones next to whatever just went wrong. ~6KB of RAM.
+#define LOG_RING_LINES      48
+#define LOG_LINE_MAX        128
+
+// Loki rejects samples whose timestamps are implausible (reject_old_samples),
+// and millis() is not a wall clock, so the board needs real time before it can
+// push anything. Until NTP lands, lines are buffered, not sent.
+#define NTP_SERVER    "pool.ntp.org"
+#define NTP_TIMEOUT_MS  10000UL
+
+// ----------------------------------------------------------------------------
+// Over-the-air updates (ota.cpp)
+// ----------------------------------------------------------------------------
+// PULL-based, and it has to be: LAN OTA (ArduinoOTA, espota) needs to reach the
+// board, and client isolation means nothing can. So the board polls a manifest
+// on a public host and updates itself.
+//
+// GitHub Releases is that host -- github.com/kensac/esp32-led is public, so it
+// costs nothing and needs no homelab involvement. min_spiffs.csv keeps both
+// 1.875MB OTA slots alive (firmware is ~1.29MB), so a failed update rolls back
+// to the running image rather than bricking the panel.
+//
+// Set to "" to disable.
+#define OTA_MANIFEST_URL \
+  "https://github.com/kensac/esp32-led/releases/latest/download/firmware.json"
+
+// Bumped by hand, compared against the manifest's "version". Integer rather
+// than semver because the only question being asked is "is the published build
+// newer than this one".
+#define FIRMWARE_VERSION  1
+
+// Hourly. There is no urgency to an update and each check is a TLS handshake.
+#define OTA_CHECK_INTERVAL_MS  3600000UL

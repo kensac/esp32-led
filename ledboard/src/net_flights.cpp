@@ -4,6 +4,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <esp_task_wdt.h>
 #include <math.h>
 
 static const float FT_PER_NM = 6076.12f;
@@ -95,6 +96,16 @@ static bool parseAltitude(JsonVariantConst v, int& outFt) {
 
 static const unsigned long BODY_IDLE_TIMEOUT_MS = 10000;
 
+// Total wall-clock budget for reading one body, as opposed to the per-gap
+// timeout above. Both are needed and they catch different things: the idle
+// timeout catches a connection that STOPS, this catches one that trickles.
+// readBytes() resets its idle timer on every chunk received, so a body
+// arriving slowly enough can hold the loop task for minutes while never once
+// tripping the gap timeout -- which is exactly what happened on 2026-08-30,
+// when an 86KB feed on a weak signal held loop() long enough for the task
+// watchdog to fire and reboot the board mid-poll.
+static const unsigned long BODY_TOTAL_TIMEOUT_MS = 20000;
+
 // ----------------------------------------------------------------------------
 // A Stream wrapper whose read() blocks instead of reporting end-of-input.
 //
@@ -112,8 +123,8 @@ static const unsigned long BODY_IDLE_TIMEOUT_MS = 10000;
 // ----------------------------------------------------------------------------
 class BlockingStream : public Stream {
  public:
-  BlockingStream(WiFiClient& c, unsigned long timeoutMs)
-      : client_(c), timeout_(timeoutMs) {}
+  BlockingStream(WiFiClient& c, unsigned long timeoutMs, unsigned long totalMs)
+      : client_(c), timeout_(timeoutMs), total_(totalMs), start_(millis()) {}
 
   int available() override { return client_.available(); }
   int peek() override      { return client_.peek(); }
@@ -125,7 +136,8 @@ class BlockingStream : public Stream {
       if (client_.available() > 0) return client_.read();
       if (!client_.connected() && client_.available() == 0) return -1;  // done
       if (millis() - t0 > timeout_) return -1;                          // stalled
-      delay(1);
+      if (expired()) return -1;                                         // too slow
+      wait();
     }
   }
 
@@ -137,18 +149,35 @@ class BlockingStream : public Stream {
       if (avail > 0) {
         size_t want = (size_t)avail < len - got ? (size_t)avail : len - got;
         int n = client_.readBytes((uint8_t*)buf + got, want);
+        // NOTE: t0 resets on every chunk, which is why the per-gap timeout
+        // alone cannot bound this loop. expired() is what does.
         if (n > 0) { got += (size_t)n; t0 = millis(); continue; }
       }
       if (!client_.connected() && client_.available() == 0) break;
       if (millis() - t0 > timeout_) break;
-      delay(1);
+      if (expired()) break;
+      wait();
     }
     return got;
   }
 
  private:
+  bool expired() const { return millis() - start_ > total_; }
+
+  // Feed the task watchdog while waiting for the socket. A body that is
+  // arriving, just slowly, means the loop task is alive and doing its job --
+  // rebooting it would be a false positive, and the bounded timeouts above
+  // already guarantee this cannot become an unbounded stall. Without this the
+  // watchdog and the flight poll fight each other on a weak signal.
+  void wait() {
+    esp_task_wdt_reset();
+    delay(1);
+  }
+
   WiFiClient& client_;
-  unsigned long timeout_;
+  unsigned long timeout_;   // max gap between bytes
+  unsigned long total_;     // max wall-clock for the whole body
+  unsigned long start_;
 };
 
 // `retryable` distinguishes a transport hiccup worth another go from a
@@ -166,7 +195,7 @@ static bool httpGetJsonOnce(const char* url, JsonDocument& doc,
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   if (!http.begin(client, url)) {
-    Serial.println("[http] begin failed");
+    logf("[http] begin failed\n");
     return false;
   }
 
@@ -174,7 +203,7 @@ static bool httpGetJsonOnce(const char* url, JsonDocument& doc,
   if (code != HTTP_CODE_OK) {
     // A real HTTP status is a definitive answer. 404 from adsbdb just means
     // the callsign is unknown; retrying would only waste a poll interval.
-    Serial.printf("[http] %s -> %d\n", url, code);
+    logf("[http] %s -> %d\n", url, code);
     retryable = (code < 0);      // negative codes are transport failures
     http.end();
     return false;
@@ -184,14 +213,14 @@ static bool httpGetJsonOnce(const char* url, JsonDocument& doc,
   WiFiClient* raw = http.getStreamPtr();
   if (!raw) { http.end(); return false; }
 
-  BlockingStream body(*raw, BODY_IDLE_TIMEOUT_MS);
+  BlockingStream body(*raw, BODY_IDLE_TIMEOUT_MS, BODY_TOTAL_TIMEOUT_MS);
   DeserializationError err =
       deserializeJson(doc, body, DeserializationOption::Filter(filter));
   http.end();
 
   bool ok = !err;
   if (err) {
-    Serial.printf("[json] %s (content-length %d, heap %u, max block %u)\n",
+    logf("[json] %s (content-length %d, heap %u, max block %u)\n",
                   err.c_str(), expected, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   }
   return ok;
@@ -350,7 +379,7 @@ TrackResult pollFlights(FlightList& out) {
     if (out.items[i].inWindow) { lead = &out.items[i]; break; }
   }
 
-  Serial.printf("[track] %d airborne (%d in window), nearest visible %s "
+  logf("[track] %d airborne (%d in window), nearest visible %s "
                 "at %.1fnm rel %+.0f elev %.0f\n",
                 out.count, out.totalInView,
                 lead ? lead->callsign : "-",

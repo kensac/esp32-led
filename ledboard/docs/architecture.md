@@ -22,6 +22,9 @@ esp32-led/
     │   ├── main.cpp              loop, view state, WiFi, remote poll
     │   ├── net_flights.cpp       Settings, HTTP+JSON, pollFlights, route cache
     │   ├── remote.cpp            reads settings from PocketBase
+    │   ├── health.cpp            watchdog, liveness + heap guards, phase marker
+    │   ├── net_logs.cpp          logf() ring buffer, batched push to Loki
+    │   ├── ota.cpp               pull-based firmware update from GitHub Releases
     │   ├── ui.cpp                the three views
     │   ├── airlines.cpp          logo lookup + brand-colour fallback
     │   └── touch.cpp             capacitive touch (currently non-functional)
@@ -84,6 +87,27 @@ afford and the part you need. Don't reintroduce it without re-reading this.
 
 An AeroAPI key was pasted into an early chat session. **It should be rotated**;
 nothing in the firmware uses it.
+
+## The one network fact everything else follows from
+
+**The apartment WiFi blocks client-to-client traffic.** Nothing can reach the
+board: not this Mac, not the homelab, not a phone. The board can make outbound
+connections to public hosts and nothing else.
+
+This is not a detail, it is the constraint that shapes every remote feature in
+this repo, and each one was designed around it rather than against it:
+
+| Want | Why the obvious answer fails | What we do |
+|---|---|---|
+| change the view remotely | no inbound path for a web request | board POLLS PocketBase |
+| get logs off the board | Loki/Prometheus are tailnet-only and would have to reach in | board PUSHES to Loki |
+| update the firmware | ArduinoOTA/espota connect TO the board | board PULLS from GitHub Releases |
+| restart a wedged board | a reset endpoint needs the board to answer, and a wedged board does not | board restarts ITSELF |
+
+The homelab repo records the same fact independently, in
+`rpi-vps-config/homeassistant/packages/roku_bulbs.yaml` ("apartment WiFi client
+isolation kills any local path") and in the rpi being Tailscale-only. If you
+find yourself designing something that connects to the board, stop.
 
 ## The visibility model
 
@@ -156,10 +180,116 @@ unreachable host, 403, 404, malformed JSON or an unrecognised value all leave
 the board running on what it already had, logging once per state change rather
 than per poll.
 
-> **Status: the collection does not exist yet.** Creating it needs PocketBase
-> superuser credentials, and per the homelab repo's own guidance production
-> changes go through the user. The board currently gets a 404 and
-> runs on `config.h` defaults. **The parse path has never seen a 200 response.**
+> **Status: live.** The collection exists and the portfolio's `/ledboard` panel
+> writes to it; the board has been observed applying `brightness`, `radar_style`
+> and the full geometry block from a real 200 response. The parse path that this
+> file previously flagged as unverified is now exercised every 5 seconds.
+>
+> The panel creates the collection itself on first visit (a one-time setup form
+> that takes superuser credentials in the browser and never stores them), which
+> is why this no longer needs a human with a password. See
+> `personal-portfolio/docs/ledboard.md`.
+
+## Self-heal
+
+`health.cpp`. The board restarts itself, because nothing else can restart it.
+
+Three guards, catching different failures — the distinction matters, because
+the second one is the one that actually bites:
+
+1. **Task watchdog** (60s, `panic=true`) — catches loop() not returning at all.
+2. **Liveness rule** (10 min) — catches loop() running happily and feeding the
+   watchdog while every poll fails. The watchdog cannot see this: the task is
+   alive, just useless. From the window it looks identical to a hang.
+3. **Heap floor** — catches slow fragmentation. Both free heap and *largest
+   contiguous block* are checked, because with no PSRAM the second one is what
+   kills a TLS handshake while total-free still looks healthy.
+
+Thresholds are **measured, not guessed**. During a busy poll (86KB feed, ~110
+aircraft) the board legitimately runs down to ~92KB free with a largest block of
+~45KB. An early draft used a 60KB block floor — above that normal working low —
+which would have restarted a healthy board every busy evening, manufacturing the
+exact fault it exists to catch. If you retune these, soak against a busy sky
+first.
+
+`WATCHDOG_TIMEOUT_S` must clear the **worst**-case loop pass, not the typical
+one: a single pass can do a settings poll, a flight poll and a route lookup back
+to back, each with its own HTTP timeout on top of a TLS handshake.
+
+### Knowing why it rebooted
+
+Two facts survive the reset in RTC memory (`RTC_NOINIT_ATTR`, which is not
+zeroed at startup — hence the magic number guarding against garbage on a cold
+boot):
+
+- the **reason**, if we restarted ourselves, and a running count
+- the **phase**, i.e. what the board was about to do when the lights went out
+
+So the boot after a hang says:
+
+```
+[health] boot: task watchdog
+[health] hung during: flight-poll
+```
+
+Without the phase marker a watchdog reboot tells you only *that* loop() stopped,
+never where — and the board is across the room with no cable in it. `esp_reset_reason()`
+is also decoded on every boot; **`brownout` points at the PSU or cable, not at any
+code in this repo**, which is worth ruling out first since a 64x64 HUB75 panel at
+full white pulls several amps.
+
+## Log shipping
+
+`net_logs.cpp`. Use `logf()`, not `Serial.printf()`, for anything worth reading
+after the fact — serial only exists while someone is standing at the board with
+a USB cable, and the failure worth diagnosing never happens then.
+
+`logf()` writes to serial *and* to a 48-line ring buffer, batched every 30s to
+Loki at `ingest.kanishksachdev.com`. Labels are `{job="ledboard", host="trinity"}`.
+
+Things that are load-bearing:
+
+- **Loki indexes on wall-clock time**, and `millis()` is not one, so the board
+  runs NTP and buffers rather than shipping until the clock is set. Lines
+  captured before that are dropped rather than back-dated — Loki rejects samples
+  outside `reject_old_samples_max_age` (168h), and one bad timestamp would take
+  the whole batch with it.
+- **Push failures are reported to serial ONLY**, never through `logf()`. Logging
+  a push failure through the thing that pushes is a feedback loop.
+- **Overflow drops the oldest lines** and ships the count, so a gap stays
+  visible as a gap. The newest lines are the ones next to whatever just broke.
+- The endpoint is **write-only by routing**: traefik matches `Path()`, not
+  `PathPrefix()`, so the query API, `/metrics`, `/ready` and `/labels` all 404
+  on that hostname. Verified by probe from outside, not assumed.
+- The credential is device-scoped HTTP Basic, in gitignored `config.h`. Rotating
+  it means `LEDBOARD_LOKI_PASSWORD` + `HETZNER_LOKI_INGEST_USERS` in Infisical
+  and a hetzner deploy.
+- Note the basicauth username (`ledboard-trinity`) is deliberately **not** the
+  same string as the `host` label (`trinity`). Do not write anything that
+  assumes they match.
+
+## Over-the-air updates
+
+`ota.cpp`. Pull-based, hourly, against **GitHub Releases** — the repo is public,
+so this costs nothing and puts no credential on a device sitting in a window.
+The board fetches a small manifest, compares one integer against
+`FIRMWARE_VERSION`, and only then spends bandwidth on a 1.3MB image.
+
+```json
+{ "version": 2, "url": "https://github.com/kensac/esp32-led/releases/download/v2/firmware.bin" }
+```
+
+Bump `FIRMWARE_VERSION` in `config.h`/`config.example.h` in the same change that
+publishes a release, or the board will re-download forever.
+
+Safety is the partition table, not this code: `min_spiffs.csv` gives two 1.875MB
+app slots against a ~1.3MB image, so a failed or truncated download leaves the
+running slot untouched. **That is why `platformio.ini` chose `min_spiffs` over
+`huge_app`** — `huge_app` is bigger but drops the second OTA slot, which would
+make a failed update a brick on a device nobody can reach.
+
+The download blocks for far longer than the watchdog timeout, so the progress
+callback feeds the watchdog. Same reasoning as `BlockingStream::wait()`.
 
 ## Build, flash, monitor
 
@@ -191,6 +321,12 @@ EOF
 ```
 
 Serial input: `n` cycles the view, `t` dumps raw touch readings for 15s.
+
+**You usually do not need the cable any more.** The same log goes to Grafana
+(the "Devices" dashboard, filtered on `{job="ledboard"}`), which is the only way
+to see a fault that happens while nobody is standing there — which is all of the
+interesting ones. Use serial for the boot sequence and for anything in the first
+20 seconds, before NTP lands and shipping starts.
 
 Log prefixes: `[track]` per poll, `[show]` on aircraft change, `[cfg]` and
 `[view]`/`[bright]` on remote changes, `[remote]` on endpoint state change,
@@ -257,25 +393,45 @@ ring, both before flashing.
    largest contiguous block this part can allocate is about 110KB, so a
    whole-body buffer is a dead end. Streaming keeps memory proportional to the
    *filtered* document instead of the response.
-3. **airplanes.live 403s a default or absent User-Agent.** `HTTP_USER_AGENT`
+3. **A per-gap read timeout is not a total deadline.** `BlockingStream`'s
+   `readBytes()` resets its idle timer on **every chunk received**, so a body
+   that arrives slowly but never actually stops can hold the loop task for
+   minutes without once tripping the gap timeout. On 2026-08-30 an 86KB feed on
+   a weak signal did exactly that and the task watchdog rebooted the board
+   mid-poll. Fixed with `BODY_TOTAL_TIMEOUT_MS` (a whole-body budget) *plus*
+   feeding the watchdog from `wait()` while bytes are genuinely arriving —
+   because a slow-but-progressing download means the task is alive and doing its
+   job, and rebooting it would be a false positive. Both halves are needed:
+   the deadline bounds the damage, the feeding prevents the false alarm.
+
+4. **airplanes.live 403s a default or absent User-Agent.** `HTTP_USER_AGENT`
    is set explicitly for this reason.
-4. **`HTTPClient::begin` takes `WiFiClient&`, not `Client&`.**
+5. **`HTTPClient::begin` takes `WiFiClient&`, not `Client&`.**
    `WiFiClientSecure` derives from `WiFiClient`, so cast to that.
-5. **`TomThumb.h` will fool a naive parser.** Its comments contain text like
+6. **`TomThumb.h` will fool a naive parser.** Its comments contain text like
    `// 0x20 ' '` which a byte regex reads as data, and it has an
    `#if TOMTHUMB_USE_EXTENDED` block that is not compiled. Strip comments and
    cut at the `#if`, or glyph offsets shift and everything renders garbled.
-6. **`%-6.6s` silently truncated 7-char ICAO callsigns** — `UAL1389` rendered
+7. **`%-6.6s` silently truncated 7-char ICAO callsigns** — `UAL1389` rendered
    as `UAL138`, a different flight number.
-7. **The building WiFi blocks client-to-client traffic**, so you cannot serve
+8. **The building WiFi blocks client-to-client traffic**, so you cannot serve
    test data from the Mac to the board (matches the note about the apartment
    network in the homelab repo). Verification has to go through a public host.
 
 ## Open items
 
-- **PocketBase collection not created** — needs superuser credentials.
-- **Remote parse path unverified against a real 200.** The HTTP layer is proven
-  (it handles the 404 correctly); applying `view`/`brightness`/geometry is not.
+- **INTERMITTENT HANG, NOT YET ROOT-CAUSED.** The board wedges hard enough to
+  trip the task watchdog, reproducibly during a busy sky (86KB feed, repeated
+  `[json] IncompleteInput`) and not at all during a quiet one. This is almost
+  certainly the long-standing "panel stops updating, needs a power cycle" fault:
+  before `health.cpp` existed there was no watchdog, so the same hang simply
+  froze the display indefinitely with no reboot and no trace.
+  **It is survivable and visible now, not fixed** — the board self-recovers in
+  ~60s and says `[health] hung during: <phase>` on the way back up. The body
+  total-deadline fix (gotcha 3) removed one contributor but demonstrably not all
+  of them; the remaining suspect is a block inside the TLS handshake, which
+  never yields back to our code. Watch the Grafana "Devices" reboot panel and
+  grep `hung during` to find the phase.
 - **Touch does not work.** Implemented on T9/GPIO32; baseline reads 49 with no
   response to a finger, consistent with no pad actually wired to that pin.
   Send `t` over serial to dump raw T9 and T8 readings while touching — if
@@ -296,10 +452,19 @@ ring, both before flashing.
 2. **Verify on hardware.** The board is usually plugged in; a build that
    compiles proves very little here. Soak for a few minutes and count crashes —
    two separate reboot loops in this project's history looked fine for 30
-   seconds.
+   seconds. **Soak against a busy sky**: the known hang only reproduces when the
+   feed is large (evenings, ~110 aircraft, 86KB), and a quiet-sky soak will
+   happily run clean for five minutes and prove nothing. Count `[health] boot:`
+   lines, not just "did it look alive".
 3. **Preview layout changes** with `tools/preview_views.py` before flashing.
    The panel is 64×64 and everything collides with everything.
 4. Don't add fields to a view without checking the pixel budget in the layout
    comment at the top of `ui.cpp`.
-5. The user cannot see serial output and the assistant cannot see the panel.
-   Say which of the two any given claim rests on.
+5. **Log with `logf()`, not `Serial.printf()`.** Serial-only lines are
+   invisible in every situation this project actually needs debugging in. The
+   exception is anything about log shipping itself, which must stay on serial to
+   avoid a feedback loop.
+6. The user cannot see serial output and the assistant cannot see the panel.
+   Say which of the two any given claim rests on. Now that logs ship, "it is in
+   Grafana" is a third kind of evidence and is usually the strongest — but it
+   only covers what happened after NTP set the clock.

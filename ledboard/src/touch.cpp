@@ -46,11 +46,11 @@ void touchBegin() {
   // an implausible baseline as "no pad attached" and stay disabled.
   enabled = baseline > TOUCH_MIN_BASELINE;
 
-  Serial.printf("[touch] pin %d baseline %u -> %s\n",
+  logf("[touch] pin %d baseline %u -> %s\n",
                 TOUCH_PIN, baseline,
                 enabled ? "enabled" : "disabled (no pad detected)");
   if (enabled) {
-    Serial.printf("[touch] press threshold %u\n",
+    logf("[touch] press threshold %u\n",
                   (unsigned)(baseline * TOUCH_THRESHOLD_PCT / 100));
   }
 }

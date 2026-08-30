@@ -131,7 +131,7 @@ bool fetchRemoteState(RemoteState& out) {
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     if (code != lastFailCode) {
-      Serial.printf("[remote] %s -> %d (keeping current view)\n",
+      logf("[remote] %s -> %d (keeping current view)\n",
                     REMOTE_STATE_URL, code);
       lastFailCode = code;
     }
@@ -145,13 +145,13 @@ bool fetchRemoteState(RemoteState& out) {
   http.end();
 
   if (lastFailCode != 0) {
-    Serial.println("[remote] state endpoint reachable again");
+    logf("[remote] state endpoint reachable again\n");
     lastFailCode = 0;
   }
 
   JsonDocument doc;
   if (deserializeJson(doc, body)) {
-    Serial.println("[remote] unparseable state payload");
+    logf("[remote] unparseable state payload\n");
     return false;
   }
 

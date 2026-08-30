@@ -194,3 +194,78 @@ void uiShowFlight(const Flight& f, const Route& r, bool stale);
 void uiShowList(const FlightList& list, const Flight& selected, bool stale);
 void uiShowRadar(const FlightList& list, const Flight& selected, bool stale);
 void uiClear();
+
+// ----------------------------------------------------------------------------
+// health.cpp
+// ----------------------------------------------------------------------------
+
+// Why the board restarted itself, carried across the reset in RTC memory so
+// the next boot can say it out loud. Without this a self-restart is
+// indistinguishable in the log from someone pulling the plug.
+enum HealthRestartReason {
+  HEALTH_RESTART_NONE     = 0,
+  HEALTH_RESTART_NO_POLLS = 1,  // loop alive, but nothing succeeded in a while
+  HEALTH_RESTART_LOW_HEAP = 2,  // no contiguous block left large enough to work
+};
+
+// Arm the task watchdog and report why the last boot happened. Call early in
+// setup(), but after Serial, since the reset reason is the most useful line in
+// the whole log after an unexplained restart.
+void healthBegin();
+
+// Record what the board is about to do, so that if it never comes back the
+// NEXT boot can say where it stopped. Survives the reset in RTC memory. Cheap
+// -- a string copy -- so it is fine to call around every blocking operation.
+void healthPhase(const char* phase);
+
+// Mark the board as doing its job. An empty sky counts -- that is a valid
+// answer from a working feed, not a failure.
+void healthPollSucceeded();
+
+// Feed the watchdog and evaluate the liveness and heap guards. Call every loop
+// pass, not once per poll: the watchdog is measuring whether loop() still
+// turns over at all.
+void healthTick();
+
+// Record a reason and reboot. Does not return.
+void healthRestart(int reason);
+const char* healthRestartReasonName(int reason);
+
+// ----------------------------------------------------------------------------
+// net_logs.cpp
+// ----------------------------------------------------------------------------
+
+// Log a line to serial AND to the ring buffer that gets shipped to the
+// homelab. Use this instead of Serial.printf for anything worth reading after
+// the fact -- serial is only visible with a USB cable attached, and the whole
+// point of shipping is that the board is usually across the room with no cable
+// in it.
+//
+// Lines longer than LOG_LINE_MAX are truncated in the shipped copy; serial
+// still gets the whole thing.
+void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// Start the shipper and kick off the NTP sync it depends on. Non-blocking:
+// lines buffer until real time arrives, because Loki rejects samples with
+// implausible timestamps and millis() is not a wall clock.
+void logsBegin();
+
+// Push a batch if one is due. Cheap and safe to call every loop pass.
+void logsTick();
+
+// Push immediately, giving up after budgetMs. Best-effort, for the moment
+// before a deliberate restart when the reason line is the thing worth saving.
+void logsFlushBlocking(unsigned long budgetMs);
+
+// ----------------------------------------------------------------------------
+// ota.cpp
+// ----------------------------------------------------------------------------
+
+// Check the published manifest and, if it names a newer build, download and
+// install it. Reboots into the new image on success; on any failure the board
+// keeps running the image it is on.
+//
+// Pull-based because it has to be: LAN OTA needs to reach the board and the
+// apartment WiFi's client isolation means nothing can.
+void otaBegin();
+void otaTick();
