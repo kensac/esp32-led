@@ -268,7 +268,16 @@ Things that are load-bearing:
   same string as the `host` label (`trinity`). Do not write anything that
   assumes they match.
 
-## Over-the-air updates
+## Over-the-air updates — DEFERRED, but the board is still watching
+
+> **Status: deliberately not in use, and not safe to switch on as written.**
+> The mechanism works and is compiled in; the *hosting* is the problem. See
+> "Why it is deferred" below before publishing anything to Releases.
+>
+> **The running firmware polls the manifest URL every hour.** It is inert only
+> because nothing is published there. Attach a `firmware.json` to a release on
+> the public repo and any board in the field will download and install it
+> unattended, with no prompt and no review. Do not publish one casually.
 
 `ota.cpp`. Pull-based, hourly, against **GitHub Releases** — the repo is public,
 so this costs nothing and puts no credential on a device sitting in a window.
@@ -290,6 +299,40 @@ make a failed update a brick on a device nobody can reach.
 
 The download blocks for far longer than the watchdog timeout, so the progress
 callback feeds the watchdog. Same reasoning as `BlockingStream::wait()`.
+
+### Why it is deferred
+
+**`config.h` is compiled into the image, so the binary contains your secrets in
+plaintext.** Verified, not assumed:
+
+```
+$ strings .pio/build/trinity/firmware.bin | grep -c "bGVkYm9hcmQtdHJpbml0eTo"
+1                                    # the Loki basic-auth credential
+$ strings .pio/build/trinity/firmware.bin | grep -qF "$WIFI_PASSWORD" && echo present
+present                              # the apartment WiFi password
+```
+
+Publishing that `firmware.bin` to a **public** GitHub Release hands both to
+anyone who downloads it. The very thing that made Releases attractive — a public
+repo, free, no homelab dependency — is what makes it unusable for an artifact
+built this way. A CI job that builds and publishes on tag was designed and then
+abandoned for exactly this reason; do not rebuild it without reading this
+paragraph.
+
+Two ways to make OTA safe, neither done:
+
+**A. Move secrets out of the image** into NVS (`Preferences`), provisioned once
+over USB. The published binary then carries no secrets and public Releases work
+as originally intended. This is the right fix: it also means rotating the Loki
+credential or changing WiFi never needs a rebuild, which matters for a device
+that is hard to reach. Costs one USB session.
+
+**B. Host the binary privately** on hetzner behind the same basicauth as the
+log ingest. Smaller change and safe today, but it puts updates back behind the
+homelab and leaves secrets in the image, so a leaked binary is still a leaked
+password.
+
+Until one of them lands, **USB is the only way to change this firmware.**
 
 ## Build, flash, monitor
 
@@ -432,6 +475,11 @@ ring, both before flashing.
   of them; the remaining suspect is a block inside the TLS handshake, which
   never yields back to our code. Watch the Grafana "Devices" reboot panel and
   grep `hung during` to find the phase.
+- **OTA deferred on a secrets-in-binary problem.** The mechanism is written,
+  compiled in and polling; the hosting is not solved. `firmware.bin` contains
+  the WiFi password and the Loki credential as plaintext, so it cannot go to a
+  public Release. See "Why it is deferred" for options A and B. Note the boards
+  in the field are already watching the manifest URL.
 - **Touch does not work.** Implemented on T9/GPIO32; baseline reads 49 with no
   response to a finger, consistent with no pad actually wired to that pin.
   Send `t` over serial to dump raw T9 and T8 readings while touching — if
