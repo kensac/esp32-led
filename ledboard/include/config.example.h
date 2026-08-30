@@ -38,7 +38,7 @@
 // 120-degree arc, about what you see through an ordinary window.
 #define WINDOW_FOV_HALF_DEG  60.0f
 
-// Search radius in nautical miles (airplanes.live allows up to 250).
+// Search radius in nautical miles.
 // 40nm is tuned for this location: a tighter radius leaves the panel idle
 // because only a couple of aircraft sit inside the window arc at any moment.
 #define SEARCH_RADIUS_NM  40
@@ -79,7 +79,7 @@
 // ----------------------------------------------------------------------------
 // Timing
 // ----------------------------------------------------------------------------
-#define POLL_INTERVAL_MS      6000UL   // airplanes.live allows 1 req/sec
+#define POLL_INTERVAL_MS      6000UL   // the feeds ask for <= 1 req/sec
 #define STALE_AFTER_MS       45000UL   // dim the panel after this with no target
 #define CLEAR_AFTER_MS      600000UL   // blank entirely after 10 min idle
 
@@ -126,6 +126,21 @@
 // disabled and the board just runs the detail view.
 #define TOUCH_MIN_BASELINE    20
 
-// Identify ourselves to the free APIs. A generic/absent User-Agent gets a 403
-// from airplanes.live.
+// Identify ourselves to the free APIs. Some of them 403 a generic or absent
+// User-Agent.
 #define HTTP_USER_AGENT  "ledboard-flighttracker/1.0"
+
+// ----------------------------------------------------------------------------
+// Aircraft feed
+// ----------------------------------------------------------------------------
+// Base URL of the readsb-style point query; "/{lat}/{lon}/{radius}" is appended.
+// The feed must return an "ac" array whose entries carry "dst" and "dir"
+// precomputed relative to the query point -- the firmware does not do the
+// great-circle maths itself.
+//
+// api.airplanes.live was the original source and now 403s every request with
+// "please contact us", so it needs an arrangement rather than a User-Agent
+// tweak. api.adsb.lol serves the identical schema with no key. Both are
+// community feeds; if this one closes too, opendata.adsb.fi is the next
+// candidate (its path is /api/v2/point).
+#define FLIGHT_API_BASE  "https://api.adsb.lol/v2/point"

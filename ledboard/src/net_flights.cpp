@@ -271,7 +271,7 @@ TrackResult pollFlights(FlightList& out) {
 
   char url[128];
   const Settings& cfg = settings();
-  snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.5f/%.5f/%d",
+  snprintf(url, sizeof(url), FLIGHT_API_BASE "/%.5f/%.5f/%d",
            (double)OBS_LAT, (double)OBS_LON, cfg.radiusNm);
 
   JsonDocument doc;
